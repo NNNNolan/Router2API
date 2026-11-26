@@ -26,13 +26,10 @@ public sealed class ModelMappingHealth(TimeProvider? timeProvider = null)
             {
                 return new Invocation(static _ => null);
             }
-            if (state?.CooldownUntil is { } until)
+            if (state?.CooldownUntil is not null)
             {
-                if (until > _clock.GetUtcNow())
-                {
-                    cooldownUntil = until;
-                    return null;
-                }
+                cooldownUntil = ActiveCooldown(state);
+                if (cooldownUntil.HasValue) return null;
                 // 新的一轮不接受上一冷却周期中仍未结束的请求结果。
                 state = null;
             }
@@ -41,6 +38,16 @@ public sealed class ModelMappingHealth(TimeProvider? timeProvider = null)
             return new Invocation(success => Complete(key, admittedState, success));
         }
     }
+
+    public DateTimeOffset? GetCooldownUntil(string mappingId, ModelMappingTarget target)
+    {
+        lock (_gate)
+            return _states.TryGetValue(TargetKey.Create(mappingId, target), out var state) && state.Matches(target)
+                ? ActiveCooldown(state) : null;
+    }
+
+    private DateTimeOffset? ActiveCooldown(State state)
+        => state.CooldownUntil is { } until && until > _clock.GetUtcNow() ? until : null;
 
     /// <summary>映射编辑后保留仍存在且规则不变的目标状态；规则变更会清空原状态。</summary>
     /// <param name="mapping">已持久化的映射。</param>

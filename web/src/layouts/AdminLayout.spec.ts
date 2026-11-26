@@ -43,11 +43,13 @@ async function renderPlugins(initial: PluginDescriptor[], version: string | Erro
     plugins = plugins.map(item => item.pluginKey === key ? { ...item, state: enabled ? 'Active' : 'Disabled' } : item)
     return plugins.find(item => item.pluginKey === key)!
   })
+  const destination = { template: '<div data-route-page>目标页面</div>' }
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
       { path: '/plugins', component: PluginsPage },
-      { path: '/:pathMatch(.*)*', component: { template: '<div data-route-page>目标页面</div>' } },
+      { path: '/accounts', name: 'accounts', component: destination },
+      { path: '/:pathMatch(.*)*', component: destination },
     ],
   })
   await router.push('/plugins')
@@ -129,12 +131,14 @@ describe('顶部和移动端导航', () => {
   })
 
   it('只展示正在运行且提供主页面的插件', async () => {
-    await renderPlugins([
+    const { view } = await renderPlugins([
       plugin('active'), plugin('disabled', 'Disabled'), plugin('draining', 'Draining'),
       plugin('failed', 'Failed'), plugin('headless', 'Active', false),
     ])
 
     expectMenus(['active'])
+    expect(view.findAll('.plugin-card a').filter(link => link.text() === '配置账号').map(link => link.attributes('href')))
+      .toEqual(['/accounts?plugin=active', '/accounts?plugin=headless'])
   })
 
   it.each([true, false])('切换插件后同步刷新两端菜单，没有页面时不新增入口（hasPage=%s）', async hasPage => {

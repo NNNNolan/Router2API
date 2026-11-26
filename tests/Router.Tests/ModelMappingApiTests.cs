@@ -4,6 +4,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,6 +29,34 @@ namespace Router.Tests;
 [TestClass]
 public sealed class ModelMappingApiTests
 {
+    [TestMethod]
+    public void DraftPreviewReportsCandidatesWithoutExecutingOrChangingLiveCooldowns()
+    {
+        var health = new ModelMappingHealth();
+        var platforms = new PlatformRegistry();
+        var terminal = new Mock<IPlatformTerminal>(MockBehavior.Strict);
+        platforms.Register(new("alpha", "plugin", "Alpha", terminal.Object));
+        platforms.Register(new("off", "plugin", "Offline", terminal.Object) { Enabled = false });
+        var cooled = new ModelMappingTarget("plugin", "alpha", "cooled", FailureThreshold: 1);
+        var draft = new ModelMapping(Guid.NewGuid().ToString("N"), "draft", true, [
+            cooled with { Model = "disabled", Enabled = false }, cooled with { Platform = "unloaded" },
+            cooled with { Platform = "off" }, cooled with { PluginKey = "former-owner" }, cooled,
+            cooled with { Model = "preferred" }, cooled with { Model = "backup" }]);
+        var until = health.TryBegin(draft.Id, cooled, out _)!.Complete(false);
+        until.Should().NotBeNull();
+
+        List<ModelMappingEndpoints.PreviewTarget> Preview(ModelMapping mapping) =>
+            (List<ModelMappingEndpoints.PreviewTarget>)((IValueHttpResult)ModelMappingEndpoints.Preview(mapping, platforms, health)).Value!;
+        var preview = Preview(draft);
+        preview.Select(row => row.State).Should().Equal("targetDisabled", "platformMissing", "platformDisabled", "pluginMismatch", "cooldown", "first", "standby");
+        preview[4].CooldownUntil.Should().Be(until);
+        Preview(draft with { Targets = [cooled with { FailureThreshold = 2 }] }).Single().State.Should().Be("first");
+        Preview(draft with { Enabled = false }).Should().OnlyContain(row => row.State == "mappingDisabled");
+        health.TryBegin(draft.Id, cooled, out var stillCooling).Should().BeNull();
+        stillCooling.Should().Be(until);
+        terminal.VerifyNoOtherCalls();
+    }
+
     [TestMethod]
     public async Task AdminCrudAuthorizationCatalogAndAllConversationEndpointsWorkTogether()
     {
@@ -108,11 +137,16 @@ public sealed class ModelMappingApiTests
         var cookies = login.Headers.GetValues("Set-Cookie").Select(cookie => cookie.Split(';')[0]).ToArray();
         client.DefaultRequestHeaders.Add("Cookie", string.Join("; ", cookies));
         var mapping = new ModelMapping("", "ds4", true, [new("a", "a", "real-a", RetryCount: 2), new("b", "b", "real-b", RetryCount: 1)]);
+        (await client.PostAsJsonAsync("/api/admin/model-mappings/preview", mapping)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await client.PostAsJsonAsync("/api/admin/model-mappings", mapping)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         client.DefaultRequestHeaders.Add("X-CSRF-Token", cookies.Single(cookie => cookie.StartsWith("router_admin_csrf=", StringComparison.Ordinal)).Split('=')[1]);
         client.DefaultRequestHeaders.Add("Origin", "https://foreign.example");
         (await client.PostAsJsonAsync("/api/admin/model-mappings", mapping)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
         client.DefaultRequestHeaders.Remove("Origin");
+        (await client.PostAsJsonAsync("/api/admin/model-mappings/preview", mapping with { Targets = [] })).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PostAsJsonAsync("/api/admin/model-mappings/preview", mapping)).EnsureSuccessStatusCode();
+        (await client.GetFromJsonAsync<ModelMapping[]>("/api/admin/model-mappings"))!.Should().BeEmpty();
+        calls.Should().BeEmpty();
         var created = await client.PostAsJsonAsync("/api/admin/model-mappings", mapping);
         created.EnsureSuccessStatusCode();
         var saved = (await created.Content.ReadFromJsonAsync<ModelMapping>())!;

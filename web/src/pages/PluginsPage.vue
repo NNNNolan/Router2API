@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useMessage, NAlert, NButton, NCard, NCheckbox, NDataTable, NEmpty, NIcon, NInput, NModal, NPopconfirm, NPopover, NSelect, NSpin, NTabPane, NTabs, NTag } from 'naive-ui'
 import { EllipsisHorizontalOutline } from '@vicons/ionicons5'
 import type { DataTableColumns } from 'naive-ui'
-import { api, type PluginDescriptor, type PluginReleaseIndex, type PluginReleaseSummary, type PluginTask } from '@/services/api'
+import { api, type PluginDescriptor, type PluginReleaseIndex, type PluginReleaseSummary, type PluginReloadResult, type PluginTask } from '@/services/api'
 
 const message = useMessage()
 const queryClient = useQueryClient()
@@ -34,6 +34,8 @@ const savingRepository = ref(false)
 const installing = ref(false)
 const updating = ref(false)
 const reloading = ref(false)
+const reloadResults = ref<PluginReloadResult[] | null>(null)
+const reloadLabels = { loaded: '已加载', failed: '重载失败', disabled: '已禁用，跳过重载', removed: '已移除' }
 const uploadModalOpen = ref(false)
 const uploadFile = ref<File | null>(null)
 const uploadInput = ref<HTMLInputElement | null>(null)
@@ -110,9 +112,10 @@ async function refreshLocal() {
     queryClient.invalidateQueries({ queryKey: ['plugin-updates'] }),
   ])
 }
-async function reload() {
+async function reload(pluginKey?: string) {
   reloading.value = true
-  try { await api.reloadPlugins(); await refreshLocal(); message.success('插件已重新加载') }
+  reloadResults.value = null
+  try { reloadResults.value = await api.reloadPlugins(pluginKey); await refreshLocal() }
   catch (error) { message.error(error instanceof Error ? error.message : '插件重新加载失败') }
   finally { reloading.value = false }
 }
@@ -214,8 +217,12 @@ function openSubscribe() {
   <div class="plugin-manager">
     <div class="plugin-manager-head"><div class="plugin-manager-headline">
       <div><h2>插件管理</h2><p>安装、更新和管理插件。<span v-if="pluginsQuery.isSuccess.value">当前已安装 {{ plugins.length }} 个。</span></p></div>
-      <div class="plugin-manager-actions"><NButton secondary :loading="reloading" :disabled="uploading" @click="reload">重新加载</NButton><NButton secondary :disabled="uploading" @click="uploadError = ''; uploadModalOpen = true">上传插件 ZIP</NButton><NButton type="primary" @click="openSubscribe">添加订阅仓库</NButton></div>
+      <div class="plugin-manager-actions"><NButton secondary :loading="reloading" :disabled="uploading" @click="reload()">重新加载</NButton><NButton secondary :disabled="uploading" @click="uploadError = ''; uploadModalOpen = true">上传插件 ZIP</NButton><NButton type="primary" @click="openSubscribe">添加订阅仓库</NButton></div>
     </div></div>
+    <NAlert v-if="reloadResults" :type="reloadResults.some(item => item.outcome === 'failed') ? 'warning' : 'info'" title="本次重载结果" closable @close="reloadResults = null">
+      <ul v-if="reloadResults.length" aria-live="polite"><li v-for="item in reloadResults" :key="item.pluginKey">{{ item.pluginKey }}：{{ reloadLabels[item.outcome] }}<template v-if="item.activeVersion">，{{ item.outcome === 'failed' ? '仍由旧版' : '当前版本' }} v{{ item.activeVersion }} {{ item.outcome === 'failed' ? '提供服务' : '' }}</template><template v-else-if="item.outcome === 'failed'">，无运行版本</template><template v-if="item.reason">。{{ item.reason }}</template></li></ul>
+      <span v-else>没有可重载的插件。</span>
+    </NAlert>
     <NTabs v-model:value="tab" type="line" animated class="plugin-manager-tabs">
       <NTabPane name="installed" tab="已安装插件">
         <NSpin v-if="pluginsQuery.isPending.value" class="center-spin" />
@@ -224,8 +231,9 @@ function openSubscribe() {
         <TransitionGroup v-else tag="div" name="plugin-list" class="plugin-card-grid"><NCard v-for="plugin in plugins" :key="plugin.pluginKey" class="plugin-card" :bordered="false">
           <div class="plugin-card-head"><div class="plugin-card-symbol">{{ plugin.runtime === 'jint' ? 'JS' : 'C#' }}</div><NTag :type="plugin.state === 'Active' ? 'success' : plugin.state === 'Failed' ? 'error' : 'default'" round>{{ plugin.state === 'Active' ? '运行中' : plugin.state === 'Disabled' ? '已禁用' : plugin.state === 'Draining' ? '正在停止' : '加载失败' }}</NTag></div>
           <h3>{{ plugin.name }}</h3><p class="plugin-card-description">{{ plugin.description || installedSource(plugin.pluginKey)?.description || '此插件尚未提供描述。' }}</p>
-          <div class="plugin-card-meta"><span>{{ plugin.pluginKey }}</span><span>v{{ plugin.version }}</span></div>
+          <div class="plugin-card-meta"><span>{{ plugin.pluginKey }}</span><span>v{{ plugin.version }}</span><NButton size="tiny" text :disabled="reloading || uploading" @click="reload(plugin.pluginKey)">重载此插件</NButton></div>
           <div v-if="installedSource(plugin.pluginKey)" class="plugin-card-source">来源：{{ installedSource(plugin.pluginKey)?.owner }}/{{ installedSource(plugin.pluginKey)?.repo }} · {{ installedSource(plugin.pluginKey)?.tag }}</div>
+          <RouterLink v-if="plugin.state === 'Active'" class="dashboard-link" :to="{ name: 'accounts', query: { plugin: plugin.pluginKey } }">配置账号</RouterLink>
           <div class="plugin-card-footer"><NButton v-if="plugin.tasks.length" text type="primary" @click="openTasks(plugin)">定时任务 · {{ plugin.tasks.length }}</NButton><span v-else class="plugin-card-muted">无定时任务</span>
             <div class="plugin-card-buttons"><NButton v-if="updateFor(plugin.pluginKey)" size="small" text type="primary" @click="tab = 'updates'">有更新</NButton><NButton size="small" secondary :type="plugin.state === 'Active' ? 'default' : 'primary'" :loading="togglingKey === plugin.pluginKey" :disabled="plugin.state === 'Draining' || Boolean(deletingKey)" @click="togglePlugin(plugin)">{{ plugin.state === 'Active' ? '禁用' : '启用' }}</NButton><NPopover trigger="click" placement="bottom-end" :show-arrow="false"><template #trigger><NButton size="small" quaternary :aria-label="`${plugin.name} 更多操作`" :loading="deletingKey === plugin.pluginKey" :disabled="plugin.state === 'Draining' || Boolean(togglingKey) || Boolean(deletingKey)"><template #icon><NIcon :component="EllipsisHorizontalOutline" /></template></NButton></template><NPopconfirm @positive-click="deletePlugin(plugin.pluginKey)"><template #trigger><NButton text type="error" :disabled="plugin.state === 'Draining' || Boolean(togglingKey) || Boolean(deletingKey)">删除插件</NButton></template>确定删除 {{ plugin.name }} 的插件文件？</NPopconfirm></NPopover></div>
           </div>

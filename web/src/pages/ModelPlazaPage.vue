@@ -20,7 +20,14 @@ const keyword = ref('')
 const platform = ref<string | null>(null)
 const page = ref(1)
 const pageSize = ref(20)
-const refreshing = ref(false)
+const refreshing = ref<string | null>(null)
+const platformResults = computed(() => query.data.value?.platformResults ?? [])
+const failedCount = computed(() => platformResults.value.filter(item => item.error !== null).length)
+const emptyDescription = computed(() => {
+  if (keyword.value || platform.value) return '没有匹配的模型'
+  if (!platformResults.value.length) return '尚无已启用的平台，请先安装或启用插件'
+  return failedCount.value ? '本次未取得可展示的模型，请检查平台查询结果' : '已启用的平台均返回了空目录'
+})
 
 const platformOptions = computed(() => {
   const values = new Map<string, string>()
@@ -47,16 +54,37 @@ const pageModels = computed(() => filteredModels.value.slice((page.value - 1) * 
 watch([keyword, platform, pageSize], () => { page.value = 1 })
 watch(pageCount, count => { if (page.value > count) page.value = count })
 
-async function refreshModels() {
-  refreshing.value = true
+async function refreshModels(target?: string) {
+  if (refreshing.value !== null || query.isFetching.value) return
+  refreshing.value = target ?? ''
   try {
-    const data = await api.refreshModelPlaza()
-    queryClient.setQueryData(['model-plaza'], data)
-    message.success('模型目录已刷新并写入缓存')
+    const data = await api.refreshModelPlaza(target)
+    const previous = query.data.value
+    if (target && previous) {
+      queryClient.setQueryData(['model-plaza'], {
+        ...previous,
+        models: [...previous.models.filter(item => item.platform !== target), ...data.models]
+          .sort((first, second) => first.platformName.localeCompare(second.platformName, 'zh-CN') || first.displayName.localeCompare(second.displayName, 'zh-CN')),
+        platformResults: [...previous.platformResults.filter(item => item.platform !== target), ...data.platformResults],
+      })
+    } else queryClient.setQueryData(['model-plaza'], data)
+    const failures = data.platformResults.filter(item => item.error !== null).length
+    if (failures) message.warning(`刷新完成：成功 ${data.platformResults.length - failures} 个平台，失败 ${failures} 个`)
+    else if (!data.platformResults.length) message.info('没有已启用的平台可以刷新')
+    else message.success(target ? `${target} 的模型目录已刷新` : '所有已启用平台的模型目录已刷新')
   } catch (error) {
     message.error(error instanceof Error ? error.message : '模型目录刷新失败')
   } finally {
-    refreshing.value = false
+    refreshing.value = null
+  }
+}
+
+async function copyModelId(id: string) {
+  try {
+    await navigator.clipboard.writeText(id)
+    message.success('模型 ID 已复制')
+  } catch {
+    message.error('无法写入剪贴板，请手动复制卡片上的模型 ID')
   }
 }
 
@@ -77,8 +105,8 @@ function reasoningLevels(model: ModelPlazaModel) {
 }
 
 function updatedAt(value: string) {
-  if (!value) return '尚未记录更新时间'
-  return `更新于 ${new Date(value).toLocaleString('zh-CN', { hour12: false })}`
+  if (!value) return '无公共能力资料更新时间'
+  return `公共能力资料更新于 ${new Date(value).toLocaleString('zh-CN', { hour12: false })}`
 }
 </script>
 
@@ -90,7 +118,7 @@ function updatedAt(value: string) {
           <h2>模型广场</h2>
           <p>浏览已启用的模型，比较上下文与推理能力。</p>
         </div>
-        <NButton circle :loading="refreshing" secondary type="primary" aria-label="刷新模型目录" title="刷新模型目录" @click="refreshModels">
+        <NButton circle :loading="refreshing === ''" :disabled="refreshing !== null || query.isFetching.value" secondary type="primary" aria-label="刷新模型目录" title="刷新模型目录" @click="refreshModels()">
           <template #icon><NIcon :component="RefreshOutline" /></template>
         </NButton>
       </div>
@@ -114,7 +142,17 @@ function updatedAt(value: string) {
       <NButton secondary @click="query.refetch()">重试</NButton>
     </div>
     <template v-else>
-      <NEmpty v-if="filteredModels.length === 0" :description="query.data.value?.models.length ? '没有匹配的模型' : '当前没有已启用插件模型'" class="model-plaza-empty" />
+      <details v-if="platformResults.length" :open="failedCount > 0" class="platform-results">
+        <summary>平台目录查询：成功 {{ platformResults.length - failedCount }}，失败 {{ failedCount }}</summary>
+        <ul><li v-for="result in platformResults" :key="result.platform">
+          <strong>{{ result.platform }}</strong>
+          <span>{{ result.error ?? `成功 · ${result.modelCount} 个模型` }}</span>
+          <NButton v-if="result.error" size="small" secondary :loading="refreshing === result.platform" :disabled="refreshing !== null || query.isFetching.value" :aria-label="`重试 ${result.platform}`" @click="refreshModels(result.platform)">重试此平台</NButton>
+        </li></ul>
+      </details>
+      <NEmpty v-if="filteredModels.length === 0" :description="emptyDescription" class="model-plaza-empty">
+        <template v-if="!platformResults.length" #extra><RouterLink to="/plugins" class="dashboard-link">管理插件</RouterLink></template>
+      </NEmpty>
       <div v-else class="model-plaza-grid">
         <article v-for="model in pageModels" :key="model.id" class="model-plaza-card">
           <div class="model-card-header">
@@ -135,6 +173,10 @@ function updatedAt(value: string) {
             <span v-else :class="model.supportsReasoning ? 'reasoning-level' : 'reasoning-unavailable'">{{ model.supportsReasoning ? '支持 · 未声明等级' : '推理未声明' }}</span>
             <span v-if="model.reasoningTokenLimit" class="model-reasoning-limit" :title="`推理预算上限 ${model.reasoningTokenLimit.toLocaleString()} Token`">≤ {{ formatLimit(model.reasoningTokenLimit) }}</span>
           </div>
+          <div class="model-card-actions">
+            <NButton size="small" secondary :aria-label="`复制 ${model.id} 的 ID`" @click="copyModelId(model.id)">复制 ID</NButton>
+            <RouterLink :to="{ name: 'test', query: { model: model.id } }" class="dashboard-link" :aria-label="`测试 ${model.id}`">测试此模型</RouterLink>
+          </div>
         </article>
       </div>
       <div v-if="filteredModels.length > 0" class="model-plaza-footer">
@@ -144,3 +186,11 @@ function updatedAt(value: string) {
     </template>
   </div>
 </template>
+
+<style scoped>
+.platform-results summary { cursor: pointer; font-weight: 600; }
+.platform-results ul { padding: 0; list-style: none; }
+.platform-results li, .model-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.platform-results li { margin-top: 8px; overflow-wrap: anywhere; }
+.model-card-actions { margin-top: auto; padding-top: 12px; }
+</style>

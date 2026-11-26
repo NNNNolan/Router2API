@@ -145,7 +145,13 @@ internal sealed record JsPlatformManifest
 {
     public string Name { get; init; } = "";
     public string DisplayName { get; init; } = "";
-    public string[] CredentialKinds { get; init; } = ["ApiKey"];
+    [JsonIgnore]
+    public bool HasDeclaredCredentialKinds { get; private set; }
+    public string[] CredentialKinds
+    {
+        get;
+        init { field = value; HasDeclaredCredentialKinds = true; }
+    } = ["ApiKey"];
     public int ModelCacheTtlSeconds { get; init; } = 300;
     public string? ProbeEndpoint { get; init; }
     public JsHooksManifest? Hooks { get; init; }
@@ -253,6 +259,13 @@ internal sealed record JsStreamMapperManifest
 
 internal sealed record JsPluginPackage(JsPluginManifest Manifest, string Source, string? Page, string ManifestJson)
 {
+    internal Jint.Prepared<Acornima.Ast.Module> PrepareModule()
+    {
+        try { return Jint.Engine.PrepareModule(Source, source: $"{Manifest.Id}/{Manifest.Entry}"); }
+        catch (Exception exception) when (exception is Jint.ScriptPreparationException or Acornima.ParseErrorException)
+        { throw new InvalidOperationException("JS plugin entry contains invalid module syntax.", exception); }
+    }
+
     public static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         MaxDepth = 48,

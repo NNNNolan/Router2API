@@ -15,10 +15,11 @@ export interface Metrics {
 }
 
 export interface PlatformMetric { platform: string; requests: number; errors: number; averageLatencyMs: number }
-export interface Platform { name: string; pluginKey: string; displayName: string; probeEndpoint: string | null; enabled: boolean }
+export interface Platform { name: string; pluginKey: string; displayName: string; probeEndpoint: string | null; enabled: boolean; credentialKinds?: string[] }
 // retryCount 沿用服务端字段名，表示含首次请求的总尝试次数；null 继承插件。
 export interface ModelMappingTarget { pluginKey: string; platform: string; model: string; enabled: boolean; retryCount: number | null; failureThreshold: number; cooldownSeconds: number; hideFromModelList: boolean }
 export interface ModelMapping { id: string; name: string; enabled: boolean; targets: ModelMappingTarget[] }
+export interface MappingPreviewTarget { pluginKey: string; platform: string; model: string; state: 'mappingDisabled' | 'targetDisabled' | 'platformMissing' | 'platformDisabled' | 'pluginMismatch' | 'cooldown' | 'first' | 'standby'; cooldownUntil: string | null }
 
 export interface PageResult<T> { items: T[]; page: number; pageSize: number; total: number; totalPages: number }
 export type PrivacyAction = 'off' | 'warn' | 'block' | 'redact'
@@ -108,6 +109,7 @@ export interface PluginDescriptor {
 }
 
 export interface PluginRepository { owner: string; repo: string }
+export interface PluginReloadResult { pluginKey: string; outcome: 'loaded' | 'failed' | 'disabled' | 'removed'; activeVersion: string | null; reason: string | null }
 export interface PluginReleaseSummary { tag: string; publishedAt: string | null }
 export interface PluginReleaseEntry { id: string; name: string; description: string; runtime: string; version: string; asset: string; sha256: string; contentSha256?: string | null; sizeBytes: number }
 export interface PluginReleaseIndex { schemaVersion: number; tag: string; plugins: PluginReleaseEntry[] }
@@ -127,8 +129,10 @@ export interface ModelPlazaModel {
   reasoningLevels: string[]
   reasoningTokenLimit: number | null
 }
-export interface ModelPlazaResponse { updatedAt: string; source: string; models: ModelPlazaModel[] }
+export interface ModelPlazaPlatformResult { platform: string; modelCount: number | null; error: string | null }
+export interface ModelPlazaResponse { updatedAt: string; source: string; models: ModelPlazaModel[]; platformResults: ModelPlazaPlatformResult[] }
 export interface RequestAttemptDetail { proxyId: string | null; proxyAddress: string; statusCode: number | null; outcome: string; isTransportFailure: boolean; reason: string | null; durationMs: number }
+export type RequestLogOutcome = 'Success' | 'Failed' | 'Cancelled'
 export interface UsageMetadata { source: 'plugin' | 'response' | 'estimated' | 'mixed' | 'unknown'; inputSource: string; outputSource: string; totalSource?: string | null; isPartial: boolean; algorithm: string | null; warning?: string | null }
 export interface RequestLog { cancelled?: boolean; id: string; traceId: string; platform: string | null; model: string | null; success: boolean; statusCode: number; durationMs: number; ttfbMs: number | null; usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null; usageMetadata?: UsageMetadata | null; attemptDetails?: RequestAttemptDetail[]; createdAt: string }
 export interface TaskLog { id: string; pluginKey: string; platform: string | null; taskName: string; accountId: string | null; status: string; message: string | null; error: string | null; detailsJson: string | null; durationMs: number; startedAt: string; finishedAt: string | null }
@@ -224,7 +228,14 @@ function normalizeModelPlaza(value: unknown): ModelPlazaResponse {
       reasoningTokenLimit: asNumber(pick(model, 'reasoningTokenLimit', 'reasoning_token_limit')) ?? null,
     }
   }).filter(model => model.id.length > 0)
-  return { updatedAt: asString(pick(raw, 'updatedAt', 'updated_at')) ?? '', source: asString(pick(raw, 'source')) ?? 'plugins', models }
+  const platformResults = raw.platformResults
+  if (!Array.isArray(platformResults) || !platformResults.every((item: unknown): item is ModelPlazaPlatformResult => {
+    const { platform, modelCount, error } = asObject(item)
+    return typeof platform === 'string' && platform.length > 0 && (
+      (error === null && typeof modelCount === 'number' && Number.isSafeInteger(modelCount) && modelCount >= 0)
+      || (modelCount === null && typeof error === 'string' && error.length > 0))
+  })) throw new Error('宿主未返回有效的逐平台模型查询结果')
+  return { updatedAt: asString(pick(raw, 'updatedAt', 'updated_at')) ?? '', source: asString(pick(raw, 'source')) ?? 'plugins', models, platformResults }
 }
 
 function queryString(values: Record<string, unknown>): string {
@@ -268,9 +279,9 @@ export const api = {
   metrics: (params: { timezone?: string } = {}) => request<Metrics>(`/api/admin/dashboard${queryString(params)}`),
   analyticsOverview: (params: { fromUtc?: Date; toUtc?: Date; timezone?: string; platform?: string; model?: string } = {}) => request<{ range: AnalyticsReport; live: { activeConnections: number } }>(`/api/admin/analytics/overview${queryString(params)}`),
   analytics: (params: { fromUtc?: Date; toUtc?: Date; platform?: string; model?: string; bucket?: string } = {}) => request<AnalyticsReport>(`/api/admin/analytics${queryString(params)}`),
-  logs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; platform?: string; model?: string; keyword?: string } = {}) => page(await request<unknown>(`/api/admin/logs${queryString(params)}`), value => asObject(value) as unknown as RequestLog),
+  logs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; platform?: string; model?: string; keyword?: string; outcome?: RequestLogOutcome | null } = {}) => page(await request<unknown>(`/api/admin/logs${queryString(params)}`), value => asObject(value) as unknown as RequestLog),
   taskLogs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; pluginKey?: string; platform?: string; taskName?: string; status?: string; keyword?: string } = {}) => page(await request<unknown>(`/api/admin/task-logs${queryString(params)}`), value => asObject(value) as unknown as TaskLog),
-  platforms: async () => (asArray(await request<unknown>('/api/admin/platforms')).map(asObject) as JsonObject[]).map(item => ({ name: asString(pick(item, 'name')) ?? '', pluginKey: asString(pick(item, 'pluginKey')) ?? '', displayName: asString(pick(item, 'displayName')) ?? '', probeEndpoint: asString(pick(item, 'probeEndpoint')), enabled: asBoolean(pick(item, 'enabled')) ?? true })),
+  platforms: async (): Promise<Platform[]> => (asArray(await request<unknown>('/api/admin/platforms')).map(asObject) as JsonObject[]).map(item => ({ name: asString(pick(item, 'name')) ?? '', pluginKey: asString(pick(item, 'pluginKey')) ?? '', displayName: asString(pick(item, 'displayName')) ?? '', probeEndpoint: asString(pick(item, 'probeEndpoint')), enabled: asBoolean(pick(item, 'enabled')) ?? true, credentialKinds: asArray(pick(item, 'credentialKinds')).filter((kind): kind is string => typeof kind === 'string') })),
   pluginLogs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; platform?: string; taskName?: string; level?: string; eventType?: string; keyword?: string } = {}) => page(await request<unknown>('/api/admin/plugin-logs' + queryString(params)), value => asObject(value) as unknown as PluginLog),
   accounts: async (params: PageParams & { pluginKey?: string; platform?: string; state?: string; keyword?: string } = {}) => page(await request<unknown>(`/api/admin/accounts${queryString(params)}`), normalizeAccount),
   saveAccount: (platform: string, payload: Record<string, unknown>) => request<Account>(`/api/admin/platforms/${encodeURIComponent(platform)}/accounts`, { method: 'POST', body: payload }),
@@ -287,7 +298,7 @@ export const api = {
   pluginManifest: (pluginKey: string) => request<PluginDescriptor>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/manifest`),
   pluginPage: (pluginKey: string) => request<string>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/page`),
   runPluginTask: (pluginKey: string, taskName: string) => request<void>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/tasks/${encodeURIComponent(taskName)}/run`, { method: 'POST' }),
-  reloadPlugins: async () => (asArray(await request<unknown>('/api/admin/plugins/reload', { method: 'POST' })).map(normalizePlugin)),
+  reloadPlugins: (pluginKey?: string) => request<PluginReloadResult[]>(`/api/admin/plugins${pluginKey ? '/' + encodeURIComponent(pluginKey) : ''}/reload?details=true`, { method: 'POST' }),
   uploadPlugin: async (file: File) => {
     const body = new FormData()
     body.append('file', file)
@@ -304,10 +315,11 @@ export const api = {
   pluginUpdates: () => request<PluginAvailableUpdate[]>('/api/admin/plugin-updates'),
   models: () => request<{ data: ModelDescriptor[] }>('/v1/models'),
   modelMappings: () => request<ModelMapping[]>('/api/admin/model-mappings'),
+  previewModelMapping: (draft: ModelMapping) => request<MappingPreviewTarget[]>('/api/admin/model-mappings/preview', { method: 'POST', body: draft }),
   saveModelMapping: (mapping: ModelMapping) => request<ModelMapping>(mapping.id ? `/api/admin/model-mappings/${encodeURIComponent(mapping.id)}` : '/api/admin/model-mappings', { method: mapping.id ? 'PUT' : 'POST', body: mapping }),
   deleteModelMapping: (id: string) => request<void>(`/api/admin/model-mappings/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   modelPlaza: async () => normalizeModelPlaza(await request<unknown>('/api/admin/model-plaza')),
-  refreshModelPlaza: async () => normalizeModelPlaza(await request<unknown>('/api/admin/model-plaza/refresh', { method: 'POST' })),
+  refreshModelPlaza: async (platform?: string) => normalizeModelPlaza(await request<unknown>(`/api/admin/model-plaza/refresh${queryString({ platform })}`, { method: 'POST' })),
   refreshModelMetadata: () => request<{ updatedAt: string; modelCount: number; protocolCount: number; protocolsUpdatedAt: string | null }>('/api/admin/model-metadata/refresh', { method: 'POST' }),
   apiKey: () => request<{ key: string }>('/api/admin/api-key'),
   rawApiKey: () => request<{ key: string }>('/api/admin/api-key/raw'),

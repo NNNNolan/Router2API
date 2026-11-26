@@ -13,6 +13,13 @@ namespace Router.Tests;
 public sealed class PluginLoadingTests
 {
     [TestMethod]
+    public void AdminCredentialKindsReadOnlyDeclaredNativeSchemas()
+    {
+        PluginCatalog.GetDeclaredCredentialKinds(new LifecycleTerminal()).Should().BeEquivalentTo("Cookie", "Custom");
+        PluginCatalog.GetDeclaredCredentialKinds(Mock.Of<IPlatformTerminal>()).Should().BeEmpty();
+    }
+
+    [TestMethod]
     public async Task FailedStartStopsEnteredHooksAndDisposesUnstartedTerminalsOnce()
     {
         var first = new LifecycleTerminal();
@@ -88,6 +95,7 @@ public sealed class PluginLoadingTests
         current.Verify(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [CredentialSchema(CredentialKind.Cookie), CredentialSchema(CredentialKind.Custom)]
     private sealed class LifecycleTerminal : IPlatformTerminal, IPluginModule, IDisposable
     {
         public bool FailStart { get; init; }

@@ -1,17 +1,24 @@
 using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Json;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Text;
 using System.Text.Json;
 using System.Buffers.Binary;
 using FluentAssertions;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Plugins.UploadFixture;
 using Router.Contracts.Host;
+using Router.Contracts.Plugins;
 using Router.Host.Api;
 using Router.Host.Plugins;
 using Router.Host.Security;
@@ -66,6 +73,134 @@ public sealed class PluginUploadTests
         using var valid = JsZip("upload-js", "3.0", "");
         (await fixture.Service.UploadAsync(valid, CancellationToken.None)).State.Should().Be("Active");
         File.Exists(Path.Combine(fixture.Root, ".disabled", "upload-js.disabled")).Should().BeFalse();
+    }
+
+    [TestMethod]
+    public async Task ManualReloadReportsEachAttemptWithoutExposingPluginExceptions()
+    {
+        await using var fixture = new Fixture();
+        foreach (var id in new[] { "healthy", "broken", "standby" })
+        {
+            using var archive = JsZip(id, "1.0", "");
+            await fixture.Service.UploadAsync(archive, CancellationToken.None);
+        }
+        await fixture.Catalog.SetEnabledAsync("standby", false);
+        await using var app = await StartReloadServer(fixture.Catalog, fixture.Root);
+        using var client = app.GetTestClient();
+        using var legacyBatch = await client.PostAsync("/api/admin/plugins/reload", null);
+        legacyBatch.EnsureSuccessStatusCode();
+        (await legacyBatch.Content.ReadFromJsonAsync<PluginDescriptor[]>())!.Should().HaveCount(3);
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "broken", "server", "plugin.mjs"),
+            "throw new Error('private exception detail'); export function invoke() {}");
+        using var response = await client.PostAsync("/api/admin/plugins/reload?details=true", null);
+        response.EnsureSuccessStatusCode();
+        var results = (await response.Content.ReadFromJsonAsync<PluginReloadResult[]>())!;
+        results.Should().Contain(new PluginReloadResult("healthy", "loaded", "1.0", null));
+        results.Should().Contain(new PluginReloadResult("standby", "disabled", null, null));
+        var failure = results.Single(item => item.PluginKey == "broken");
+        failure.Outcome.Should().Be("failed");
+        failure.ActiveVersion.Should().Be("1.0");
+        failure.Reason.Should().NotBeNullOrWhiteSpace().And.NotContain("private exception detail");
+        using var singleDetail = await client.PostAsync("/api/admin/plugins/broken/reload?details=true", null);
+        singleDetail.EnsureSuccessStatusCode();
+        (await singleDetail.Content.ReadFromJsonAsync<PluginReloadResult[]>())!.Should().ContainSingle().Which.Should().Be(failure);
+        using var legacy = await client.PostAsync("/api/admin/plugins/broken/reload", null);
+        legacy.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using var success = await client.PostAsync("/api/admin/plugins/healthy/reload", null);
+        success.EnsureSuccessStatusCode();
+        (await success.Content.ReadFromJsonAsync<PluginDescriptor>())!.PluginKey.Should().Be("healthy");
+        using var absent = await client.PostAsync("/api/admin/plugins/missing/reload?details=true", null);
+        absent.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [TestMethod]
+    public async Task LegacyCatalogSupportsBodylessReloadButDoesNotInventDetailedResults()
+    {
+        await using var fixture = new Fixture();
+        Directory.CreateDirectory(fixture.Root);
+        var catalog = new Mock<IPluginCatalog>();
+        catalog.SetupGet(service => service.All).Returns([]);
+        await using var app = await StartReloadServer(catalog.Object, fixture.Root);
+        using var client = app.GetTestClient();
+        using var legacy = await client.PostAsync("/api/admin/plugins/reload", null);
+        legacy.EnsureSuccessStatusCode();
+        using var detail = await client.PostAsync("/api/admin/plugins/one/reload?details=true", null);
+        detail.StatusCode.Should().Be(HttpStatusCode.NotImplemented);
+        catalog.Verify(service => service.ReloadAsync(null, It.IsAny<CancellationToken>()), Times.Once);
+        catalog.Verify(service => service.ReloadAsync("one", It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private static async Task<WebApplication> StartReloadServer(IPluginCatalog catalog, string root)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = root, EnvironmentName = "Production" });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddSingleton<IPluginCatalog>(catalog);
+        var app = builder.Build();
+        ApiEndpoints.MapPluginReloadEndpoints(app);
+        await app.StartAsync();
+        return app;
+    }
+
+    [TestMethod]
+    [DataRow("wrong-id", "jint", "2.0", "1", false)]
+    [DataRow("upload-js", "dotnet", "2.0", "1", false)]
+    [DataRow("upload-js", "jint", "1.9", "1", false)]
+    [DataRow("upload-js", "jint", "2.0", "9", false)]
+    [DataRow("upload-js", "jint", "2.0", "1", true)]
+    public async Task SubscriptionPreflightRejectsInvalidReplacementWhilePluginIsDisabled(
+        string actualId, string indexedRuntime, string actualVersion, string hostApi, bool broken)
+    {
+        await using var fixture = new Fixture();
+        using var first = JsZip("upload-js", "1.0", "");
+        await fixture.Service.UploadAsync(first, CancellationToken.None);
+        await fixture.Catalog.SetEnabledAsync("upload-js", false);
+        using var candidate = JsZip(actualId, actualVersion, "", broken: broken, hostApi: hostApi);
+        var staging = Path.Combine(fixture.Root, ".candidate");
+        ZipFile.ExtractToDirectory(candidate, staging);
+        var entry = new PluginReleaseEntry("upload-js", "test", "test", indexedRuntime, "2.0", "upload-js.zip", "", 0);
+        Func<Task> install = () => fixture.Service.InstallPreparedPackageAsync(staging, entry, CancellationToken.None);
+        if (broken || hostApi != "1") await install.Should().ThrowAsync<InvalidOperationException>();
+        else await install.Should().ThrowAsync<InvalidDataException>().WithMessage("*release index*");
+        fixture.Catalog.Get("upload-js")!.State.Should().Be("Disabled");
+        fixture.Catalog.Get("upload-js")!.Version.Should().Be("1.0");
+        (await File.ReadAllTextAsync(Path.Combine(fixture.Root, "upload-js", "plugin.json"))).Should().Contain("\"version\":\"1.0\"");
+    }
+
+    [TestMethod]
+    public async Task DisabledUpdatePreparesJavaScriptWithoutRunningModuleOrHooks()
+    {
+        await using var fixture = new Fixture();
+        using var first = JsZip("upload-js", "1.0", "");
+        await fixture.Service.UploadAsync(first, CancellationToken.None);
+        await fixture.Catalog.SetEnabledAsync("upload-js", false);
+        using var candidate = JsZip("upload-js", "2.0", "");
+        var staging = Path.Combine(fixture.Root, ".candidate");
+        ZipFile.ExtractToDirectory(candidate, staging);
+        await File.WriteAllTextAsync(Path.Combine(staging, "server", "plugin.mjs"), "throw new Error('must not run'); export function invoke() {}");
+        var release = new PluginReleaseEntry("upload-js", "test", "test", "jint", "2.0", "upload-js.zip", "", 0);
+        await fixture.Service.InstallPreparedPackageAsync(staging, release, CancellationToken.None);
+        fixture.Catalog.Get("upload-js")!.State.Should().Be("Disabled");
+        fixture.Catalog.Get("upload-js")!.Version.Should().Be("2.0");
+    }
+
+    [TestMethod]
+    public async Task CSharpPackageChecksDeclaredContractsFromMetadataBeforeInstallation()
+    {
+        await using var fixture = new Fixture();
+        var staging = Directory.CreateDirectory(Path.Combine(fixture.Root, ".candidate")).FullName;
+        var assembly = new PersistedAssemblyBuilder(new AssemblyName("Example") { Version = new Version(1, 0) }, typeof(object).Assembly);
+        var contract = typeof(PluginContractAttribute);
+        assembly.SetCustomAttribute(new CustomAttributeBuilder(contract.GetConstructor(Type.EmptyTypes)!, [],
+            [contract.GetProperty("MinVersion")!, contract.GetProperty("MaxVersion")!], ["9.0", "9.1"]));
+        var terminal = assembly.DefineDynamicModule("Example").DefineType("TestTerminal", TypeAttributes.Public);
+        terminal.SetCustomAttribute(new CustomAttributeBuilder(typeof(PlatformAdapterAttribute).GetConstructor([typeof(string)])!, ["sample"]));
+        terminal.CreateType();
+        assembly.Save(Path.Combine(staging, "example.dll"));
+        var entry = new PluginReleaseEntry("sample", "Example", "test", "dotnet", "1.0", "sample.zip", "", 0);
+        Func<Task> install = () => fixture.Service.InstallPreparedPackageAsync(staging, entry, CancellationToken.None);
+        await install.Should().ThrowAsync<InvalidOperationException>().WithMessage("*Contracts 2.0*");
+        Directory.Exists(Path.Combine(fixture.Root, "sample")).Should().BeFalse();
     }
 
     [TestMethod]
@@ -277,11 +412,11 @@ public sealed class PluginUploadTests
         (await fixture.Service.RepositoriesAsync(CancellationToken.None)).Should().ContainSingle();
     }
 
-    private static MemoryStream JsZip(string id, string version, string prefix, bool extra = false, bool broken = false)
+    private static MemoryStream JsZip(string id, string version, string prefix, bool extra = false, bool broken = false, string hostApi = "1")
     {
         var manifest = JsonSerializer.Serialize(new
         {
-            schemaVersion = 1, id, name = id, version, runtime = "jint", hostApi = "1", format = "esm-bundle",
+            schemaVersion = 1, id, name = id, version, runtime = "jint", hostApi, format = "esm-bundle",
             entry = "server/plugin.mjs", platform = new { name = id }, hooks = new { invoke = "invoke" }
         });
         var files = new Dictionary<string, byte[]>

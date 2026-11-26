@@ -195,9 +195,13 @@ internal sealed class DotNetPackageLoader(IPluginHostFactory hosts) : IPluginPac
     private static void ValidateContract(Assembly assembly)
     {
         var contract = assembly.GetCustomAttribute<PluginContractAttribute>();
-        if (contract is null) return;
-        if (!Version.TryParse(contract.MinVersion, out var minimum) || !Version.TryParse(contract.MaxVersion, out var maximum)
+        if (contract is not null) ValidateContractRange(contract.MinVersion, contract.MaxVersion);
+    }
+
+    internal static void ValidateContractRange(string? minVersion, string? maxVersion)
+    {
+        if (!Version.TryParse(minVersion, out var minimum) || !Version.TryParse(maxVersion, out var maximum)
             || new Version(2, 0) < minimum || new Version(2, 0) > maximum)
-            throw new InvalidOperationException($"Plugin contract {contract.MinVersion}-{contract.MaxVersion} is not supported.");
+            throw new InvalidOperationException("Plugin Contracts range does not support host Contracts 2.0.");
     }
 }

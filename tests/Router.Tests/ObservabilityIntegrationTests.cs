@@ -31,6 +31,54 @@ namespace Router.Tests;
 public sealed class ObservabilityIntegrationTests
 {
     [TestMethod]
+    public async Task ExplicitCustomAccountFieldsAreNotInferredAsBearerOrAccountMetadata()
+    {
+        await using var host = await Host.Create();
+        using var client = host.App.GetTestClient();
+        await host.Login(client);
+        client.DefaultRequestHeaders.Add("X-CSRF-Token", host.Csrf);
+        Mock.Get(host.App.Services.GetRequiredService<IAccountService>()).Setup(service => service.SaveAsync(It.IsAny<Account>(), It.IsAny<CancellationToken>()))
+            .Returns((Account account, CancellationToken _) => Task.FromResult(account));
+        var saved = await client.PostAsJsonAsync("/api/admin/platforms/demo/accounts", new { label = "alias", credentialKind = "custom", credential = new { id = "upstream-id", token = "fixture" } });
+        saved.EnsureSuccessStatusCode();
+        var data = await saved.Content.ReadFromJsonAsync<JsonElement>();
+        data.GetProperty("id").GetString().Should().NotBe("upstream-id");
+        data.GetProperty("credentialKind").GetString().Should().Be("Custom");
+        data.GetProperty("credential").GetProperty("id").GetString().Should().Be("upstream-id");
+        var flat = await client.PostAsJsonAsync("/api/admin/platforms/demo/accounts", new { label = "legacy", credentialKind = "custom", token = "fixture" });
+        flat.EnsureSuccessStatusCode();
+        (await flat.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("credential").EnumerateObject().Select(field => field.Name).Should().Equal("token");
+    }
+
+    [TestMethod]
+    public async Task AdminFiltersRequestOutcomesBeforeCountingAndPaging()
+    {
+        await using var host = await Host.Create();
+        using var client = host.App.GetTestClient();
+        await host.Login(client);
+        var store = host.App.Services.GetRequiredService<RequestLogStore>();
+        var start = DateTimeOffset.UtcNow.AddDays(-2);
+        for (var index = 0; index < 21; index++)
+            await store.WriteAsync(new RequestLog { Id = $"failed-{index}", CreatedAt = start.AddMinutes(index), StatusCode = 200 });
+        await store.WriteAsync(new RequestLog { Id = "cancelled", CreatedAt = start.AddDays(1), Cancelled = true, StatusCode = 200 });
+        await store.WriteAsync(new RequestLog { Id = "success", CreatedAt = start.AddDays(1), Success = true, StatusCode = 200 });
+        var logs = host.App.Services.GetRequiredKeyedService<SqlSugarDatabase>(SqlSugarDatabase.LogsKey);
+        using (var database = logs.CreateClient())
+            database.Insertable(new RequestLogEntity { Id = "legacy", TraceId = "legacy", CreatedAtUtc = start.AddMinutes(-1).UtcDateTime, Success = false }).SplitTable().ExecuteCommand();
+
+        var failed = (await client.GetFromJsonAsync<PagedResult<RequestLog>>("/api/admin/logs?outcome=Failed&page=2&pageSize=20"))!;
+        failed.Total.Should().Be(22);
+        failed.Items.Select(item => item.Id).Should().Equal("failed-0", "legacy");
+        foreach (var (outcome, id) in new[] { ("Success", "success"), ("Cancelled", "cancelled") })
+        {
+            var page = (await client.GetFromJsonAsync<PagedResult<RequestLog>>($"/api/admin/logs?outcome={outcome}"))!;
+            page.Total.Should().Be(1);
+            page.Items.Single().Id.Should().Be(id);
+        }
+        (await client.GetAsync("/api/admin/logs?outcome=999")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [TestMethod]
     public async Task AdminAuthGuardAllProtocolsAndQueriesShareOnePersistentSource()
     {
         await using var host = await Host.Create();

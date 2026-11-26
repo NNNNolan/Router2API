@@ -253,8 +253,8 @@ public sealed class RouterPipeline(
             using var targetStage = RequestTrace.Measure("mapping.target", target.PluginKey, target.Platform, target.Model);
             context.CancellationToken.ThrowIfCancellationRequested();
             var label = $"{target.PluginKey}/{target.Platform}/{target.Model}";
-            var registration = platforms.Get(target.Platform);
-            if (registration is null || !registration.Enabled || !registration.PluginKey.Equals(target.PluginKey, StringComparison.OrdinalIgnoreCase))
+            var registration = target.ResolvePlatform(platforms, out _);
+            if (registration is null)
             {
                 targetStage?.SetResult("unavailable");
                 details.Add(new(null, "unbound", null, "Skipped", false, $"{label}: target unavailable", 0));

@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Text.Json;
 using System.Collections.Concurrent;
 using FluentAssertions;
@@ -155,7 +154,9 @@ public sealed class ModelCatalogTests
     }
 
     [TestMethod]
-    public async Task CallerCancellationIsNotSwallowedAsAPartialSuccess()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CallerCancellationIsNotSwallowedAsAPartialSuccess(bool refreshPlaza)
     {
         using var transport = new ProxyTransportFactory();
         using var cancellation = new CancellationTokenSource();
@@ -173,7 +174,9 @@ public sealed class ModelCatalogTests
             });
         registry.Register(new("slow", "slow", "Slow", terminal.Object));
         var catalog = new ModelCatalog(registry, transport);
-        var pending = catalog.ListAsync(cancellation.Token);
+        Task pending = refreshPlaza
+            ? ApiEndpoints.RefreshModelPlazaAsync(catalog, new Mock<IModelMetadataCatalog>().Object, registry, cancellation.Token)
+            : catalog.ListAsync(cancellation.Token);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancellation.Cancel();
 
@@ -226,17 +229,20 @@ public sealed class ModelCatalogTests
             .Returns(() =>
             {
                 entered.TrySetResult();
-                return timesOut ? late.Task : Task.FromException<IReadOnlyList<ModelDescriptor>>(new HttpRequestException("模型接口不可用"));
+                return timesOut ? late.Task : Task.FromException<IReadOnlyList<ModelDescriptor>>(new HttpRequestException("private plugin error details"));
             });
         registry.Register(new("healthy", "healthy", "Healthy", healthy.Object) { ModelCacheTtl = TimeSpan.Zero });
         registry.Register(new("failed", "failed", "Failed", failed.Object) { ModelCacheTtl = TimeSpan.Zero });
+        var empty = new Mock<IPlatformTerminal>();
+        empty.Setup(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<ModelDescriptor>());
+        registry.Register(new("zero", "zero", "Zero", empty.Object));
         var metadata = new Mock<IModelMetadataCatalog>();
         metadata.Setup(value => value.GetAsync(true, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ModelMetadataSnapshot(DateTimeOffset.MinValue, []));
-        var method = typeof(ApiEndpoints).GetMethod("RefreshModelPlazaAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
         var (clock, timeouts) = ControlledClock();
-        var pending = (Task<IResult>)method.Invoke(null,
-            [new ModelCatalog(registry, transport, timeProvider: clock), metadata.Object, registry, CancellationToken.None])!;
+        var pending = ApiEndpoints.RefreshModelPlazaAsync(new ModelCatalog(registry, transport, timeProvider: clock),
+            metadata.Object, registry, CancellationToken.None);
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -245,11 +251,45 @@ public sealed class ModelCatalogTests
 
             var json = JsonSerializer.SerializeToNode(((IValueHttpResult)result).Value, JsonSerializerOptions.Web)!;
             json["models"]!.AsArray().Single()!["id"]!.GetValue<string>().Should().Be("healthy/model");
+            var outcomes = json["platformResults"]!.AsArray().ToDictionary(item => item!["platform"]!.GetValue<string>());
+            outcomes["healthy"]!["modelCount"]!.GetValue<int>().Should().Be(1);
+            outcomes["zero"]!["modelCount"]!.GetValue<int>().Should().Be(0);
+            outcomes["zero"]!["error"].Should().BeNull();
+            outcomes["failed"]!["modelCount"].Should().BeNull();
+            outcomes["failed"]!["error"]!.GetValue<string>().Should().Be(timesOut ? "查询超时" : "模型查询失败，请检查插件配置或宿主日志");
+            json.ToJsonString().Should().NotContain("private plugin error details");
             healthy.Verify(value => value.GetModelsAsync(It.Is<ModelQueryContext>(context => context.ForceRefresh), It.IsAny<CancellationToken>()), Times.Once);
             healthy.Verify(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()), Times.Once);
             failed.Verify(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()), Times.Once);
         }
         finally { late.TrySetResult([]); }
+    }
+
+    [TestMethod]
+    public async Task RetryingOnePlatformDoesNotRefreshOthersOrReturnTheirCachedModels()
+    {
+        using var transport = new ProxyTransportFactory();
+        var registry = new PlatformRegistry();
+        var healthy = HealthyTerminal();
+        var retried = new Mock<IPlatformTerminal>();
+        retried.SetupSequence(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException()).ReturnsAsync([new ModelDescriptor("back", "Back")]);
+        registry.Register(new("healthy", "healthy", "Healthy", healthy.Object));
+        registry.Register(new("retry", "retry", "Retry", retried.Object));
+        var metadata = new Mock<IModelMetadataCatalog>();
+        metadata.Setup(value => value.GetAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ModelMetadataSnapshot(DateTimeOffset.MinValue, []));
+        var catalog = new ModelCatalog(registry, transport);
+        await ApiEndpoints.RefreshModelPlazaAsync(catalog, metadata.Object, registry, default);
+
+        var result = await ApiEndpoints.RefreshModelPlazaAsync(catalog, metadata.Object, registry, default, "retry");
+        var json = JsonSerializer.SerializeToNode(((IValueHttpResult)result).Value, JsonSerializerOptions.Web)!;
+        json["models"]!.AsArray().Single()!["id"]!.GetValue<string>().Should().Be("retry/back");
+        json["platformResults"]!.AsArray().Single()!["platform"]!.GetValue<string>().Should().Be("retry");
+        var unknown = await ApiEndpoints.RefreshModelPlazaAsync(catalog, metadata.Object, registry, default, "unknown");
+        ((IStatusCodeHttpResult)unknown).StatusCode.Should().Be(StatusCodes.Status404NotFound);
+        healthy.Verify(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()), Times.Once);
+        retried.Verify(value => value.GetModelsAsync(It.Is<ModelQueryContext>(context => context.ForceRefresh), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     private static Mock<IPlatformTerminal> HealthyTerminal()

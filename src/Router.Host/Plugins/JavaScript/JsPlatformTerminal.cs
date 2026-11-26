@@ -49,7 +49,7 @@ internal sealed partial class JsPlatformTerminal : IPlatformTerminal, IPluginMod
         if (!_host.PluginKey.Equals(Manifest.Id, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("JS manifest and bound host PluginKey must match.");
         _capabilities = new JsCapabilityDispatcher(Manifest, _host, CallAsync);
-        _program = Engine.PrepareModule(package.Source, source: $"{Manifest.Id}/{Manifest.Entry}");
+        _program = package.PrepareModule();
         MainPage = package.Page is null ? null
             : new PluginMainPage(Manifest.Page?.Title ?? Manifest.Name, package.Page, Manifest.Version);
     }

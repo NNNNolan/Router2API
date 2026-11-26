@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NAlert, NButton, NCard, NCheckbox, NEmpty, NForm, NFormItem, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
-import { api, type ModelMapping, type ModelMappingTarget } from '@/services/api'
+import { api, type MappingPreviewTarget, type ModelMapping, type ModelMappingTarget } from '@/services/api'
 
 const message = useMessage()
 const queryClient = useQueryClient()
@@ -21,6 +21,14 @@ const keyword = ref('')
 const saving = ref(false)
 const busyId = ref<string | null>(null)
 const formError = ref('')
+const preview = ref<MappingPreviewTarget[] | null>(null)
+const previewing = ref(false)
+const previewLabels: Record<MappingPreviewTarget['state'], string> = {
+  first: '首个候选', standby: '后续候选', mappingDisabled: '映射已停用', targetDisabled: '目标已停用',
+  platformMissing: '平台未加载', platformDisabled: '平台已停用', pluginMismatch: '平台归属已变更', cooldown: '冷却中',
+}
+let previewRevision = 0
+watch(editing, () => { previewRevision++; preview.value = null; previewing.value = false }, { deep: true, flush: 'sync' })
 const mappings = computed(() => (query.data.value ?? []).filter(mapping => mapping.name.toLowerCase().includes(keyword.value.trim().toLowerCase())))
 const locked = computed(() => saving.value || busyId.value !== null)
 
@@ -78,7 +86,7 @@ function move(index: number, direction: number) {
 async function refreshMappings() {
   await queryClient.invalidateQueries({ queryKey: ['model-mappings'] })
 }
-async function save() {
+function readDraft(): ModelMapping | undefined {
   const mapping = editing.value
   if (!mapping) return
   formError.value = ''
@@ -91,11 +99,29 @@ async function save() {
     formError.value = '请填写有效的非负整数轮数和冷却时间；任一项为 0 表示不冷却。'
     return
   }
+  return { ...mapping, name: mapping.name.trim(), targets: mapping.targets.map(({ cooldownValue, cooldownUnit, ...target }) => ({
+    ...target, model: target.model.trim(), failureThreshold: target.failureThreshold!, cooldownSeconds: cooldownValue! * cooldownUnit,
+  })) }
+}
+async function previewDraft() {
+  const draft = readDraft()
+  if (!draft) return
+  const revision = ++previewRevision
+  preview.value = null
+  previewing.value = true
+  try {
+    const result = await api.previewModelMapping(draft)
+    if (revision === previewRevision) preview.value = result
+  } catch (error) {
+    if (revision === previewRevision) formError.value = error instanceof Error ? error.message : '预览失败'
+  } finally { if (revision === previewRevision) previewing.value = false }
+}
+async function save() {
+  const draft = readDraft()
+  if (!draft) return
   saving.value = true
   try {
-    await api.saveModelMapping({ ...mapping, name: mapping.name.trim(), targets: mapping.targets.map(({ cooldownValue, cooldownUnit, ...target }) => ({
-      ...target, model: target.model.trim(), failureThreshold: target.failureThreshold!, cooldownSeconds: cooldownValue! * cooldownUnit,
-    })) })
+    await api.saveModelMapping(draft)
     editing.value = null
     await refreshMappings()
     message.success('模型映射已保存')
@@ -177,7 +203,12 @@ async function remove(mapping: ModelMapping) {
           </div>
           <div class="mapping-editor-footer">
             <NAlert v-if="formError" type="error" role="alert" class="mapping-feedback">{{ formError }}</NAlert>
-            <div class="mapping-actions mapping-editor-actions"><NButton size="small" :disabled="locked" @click="closeEditor">取消</NButton><NButton size="small" type="primary" :loading="saving" :disabled="busyId !== null" attr-type="submit">保存映射</NButton></div>
+            <section v-if="preview" class="mapping-preview" aria-label="选路预览结果" aria-live="polite">
+              <strong>选路预览 · {{ preview.some(target => target.state === 'first') ? '按当前草稿排序' : '没有可尝试的目标' }}</strong>
+              <p class="mapping-help">未发送模型请求。账号、额度及插件动态策略在实际调用时决定。</p>
+              <ol><li v-for="target in preview" :key="`${target.pluginKey}/${target.platform}/${target.model}`"><code>{{ target.platform }}/{{ target.model }}</code> · {{ previewLabels[target.state] }}<span v-if="target.cooldownUntil">，至 {{ new Date(target.cooldownUntil).toLocaleString() }}</span></li></ol>
+            </section>
+            <div class="mapping-actions mapping-editor-actions"><NButton size="small" :loading="previewing" :disabled="locked" @click="previewDraft">预览选路</NButton><NButton size="small" :disabled="locked" @click="closeEditor">取消</NButton><NButton size="small" type="primary" :loading="saving" :disabled="busyId !== null" attr-type="submit">保存映射</NButton></div>
           </div>
         </NForm>
       </NCard>
@@ -220,6 +251,9 @@ async function remove(mapping: ModelMapping) {
 .mapping-editor-body { min-height: 0; padding: 0 16px 14px; overflow-y: auto; overscroll-behavior: contain; }
 .mapping-editor-footer { flex: none; padding: 12px 16px; border-top: 1px solid var(--border); }
 .mapping-editor-footer .mapping-feedback { margin: 0 0 10px; }
+.mapping-preview { max-height: min(24dvh, 170px); overflow: auto; overflow-wrap: anywhere; margin-bottom: 10px; }
+.mapping-preview ol { margin: 4px 0; padding-inline-start: 24px; }
+.mapping-preview .mapping-help { margin: 3px 0; }
 .mapping-search { max-width: 360px; }
 .mapping-list { display: grid; gap: 16px; }
 .mapping-card { padding: 18px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); min-width: 0; }

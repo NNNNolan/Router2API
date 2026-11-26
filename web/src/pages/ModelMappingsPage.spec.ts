@@ -26,7 +26,7 @@ async function render(initial: ModelMapping[] = []) {
     { name: 'a', pluginKey: 'plugin-a', displayName: '平台 A', enabled: true, probeEndpoint: null },
     { name: 'b', pluginKey: 'plugin-b', displayName: '平台 B', enabled: true, probeEndpoint: null },
   ])
-  vi.spyOn(api, 'modelPlaza').mockResolvedValue({ updatedAt: '', source: 'test', models: [] })
+  vi.spyOn(api, 'modelPlaza').mockResolvedValue({ updatedAt: '', source: 'test', models: [], platformResults: [] })
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   view = mount(ModelMappingsPage, { global: {
     plugins: [[VueQueryPlugin, { queryClient: client }]], renderStubDefaultSlot: true,
@@ -51,6 +51,25 @@ function number(label: string) {
 }
 
 describe('模型映射管理', () => {
+  it('只预览草稿，不保存；改动后不展示旧候选或迟到的结果', async () => {
+    const candidates = mapping.targets.map((target, index) => ({ ...target, state: index === 0 ? 'cooldown' as const : 'first' as const, cooldownUntil: null }))
+    const request = vi.spyOn(api, 'previewModelMapping').mockResolvedValue(candidates)
+    const save = vi.spyOn(api, 'saveModelMapping')
+    const page = await render([mapping])
+    await click('编辑')
+    await click('预览选路')
+    expect(request).toHaveBeenCalledWith(mapping)
+    expect(page.get('.mapping-preview').text()).toMatch(/a\/real-a.*冷却中.*b\/real-b.*首个候选/)
+    let finish!: () => void
+    request.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(candidates) }))
+    await click('预览选路')
+    select('目标 1 模型').vm.$emit('update:value', 'changed')
+    finish()
+    await flushPromises()
+    expect(page.find('.mapping-preview').exists()).toBe(false)
+    expect(save).not.toHaveBeenCalled()
+  })
+
   it('每个目标独立保存隐藏原模型开关，其他目标保持可见', async () => {
     const configured = { ...mapping, targets: [{ ...mapping.targets[0]!, hideFromModelList: true }, mapping.targets[1]!] }
     const write = vi.spyOn(api, 'saveModelMapping').mockResolvedValue(configured)

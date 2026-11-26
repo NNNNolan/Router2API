@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useMessage, NAlert, NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NSelect, NSpin, NSpace } from 'naive-ui'
 import { api, type ModelDescriptor } from '@/services/api'
 import { formatJsonResponse } from '@/services/formatJsonResponse'
 import { buildTestPayload, endpointOptions, endpointPaths, type SpeechOptions, type TestEndpoint } from '@/services/testRequestPayload'
 
+const props = defineProps<{ requestedModel?: string | (string | null)[] | null }>()
 const message = useMessage()
 const model = ref('')
 const endpoint = ref<TestEndpoint>('chat-completions')
@@ -42,6 +43,15 @@ const modelOptions = computed(() => models.value.map(item => ({
   label: item.displayName && item.displayName !== item.id ? `${item.displayName} · ${item.id}` : item.id,
   value: item.id,
 })))
+const missingTarget = computed(() => !modelsLoading.value && !modelsError.value && props.requestedModel !== undefined
+  && !models.value.some(item => item.id === props.requestedModel))
+
+function selectModel() {
+  if (props.requestedModel !== undefined) model.value = models.value.find(item => item.id === props.requestedModel)?.id ?? ''
+  else if (!models.value.some(item => item.id === model.value)) model.value = models.value[0]?.id ?? ''
+}
+
+watch(() => props.requestedModel, selectModel)
 
 async function loadModels() {
   modelsLoading.value = true
@@ -49,7 +59,7 @@ async function loadModels() {
   try {
     const result = await api.models()
     models.value = Array.isArray(result.data) ? result.data.filter(item => item.id) : []
-    if (!models.value.some(item => item.id === model.value)) model.value = models.value[0]?.id ?? ''
+    selectModel()
   } catch (reason) {
     modelsError.value = reason instanceof Error ? reason.message : '模型列表获取失败'
   } finally {
@@ -134,6 +144,9 @@ onBeforeUnmount(releaseAudio)
         <p class="field-help">模型列表来自宿主机 <code>/v1/models</code>，不再手动填写模型 ID；也可选择模型映射名。</p>
         <NAlert v-if="modelsError" type="error" title="模型列表获取失败" class="model-error">
           <NSpace align="center"><span>{{ modelsError }}</span><NButton size="small" type="primary" secondary @click="loadModels">重新获取</NButton></NSpace>
+        </NAlert>
+        <NAlert v-else-if="missingTarget" type="warning" title="指定的模型不在公开目录中" class="model-error">
+          <span v-if="typeof requestedModel === 'string'">{{ requestedModel }}：</span>模型可能已隐藏或下线，未自动替换。请手动选择其他模型或映射名，或<NButton text @click="loadModels">重新获取目录</NButton>。
         </NAlert>
         <NFormItem :label="promptLabel">
           <NInput v-model:value="prompt" type="textarea" :autosize="{ minRows: 5, maxRows: 10 }" />

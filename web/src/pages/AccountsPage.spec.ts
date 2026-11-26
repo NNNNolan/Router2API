@@ -1,8 +1,8 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
-import { NButton, NDataTable, NInput, NPagination, NSelect, type DialogOptions } from 'naive-ui'
+import { NButton, NDataTable, NInput, NModal, NPagination, NSelect, type DialogOptions } from 'naive-ui'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, type Account } from '@/services/api'
+import { api, type Account, type Platform } from '@/services/api'
 import AccountsPage from './AccountsPage.vue'
 
 const message = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
@@ -29,29 +29,77 @@ beforeEach(() => {
 })
 afterEach(() => { view?.unmount(); client?.clear(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
-async function render(initial = accounts) {
+async function render(initial = accounts, platforms: Platform[] = [], pluginKey?: string) {
   let stored = [...initial]
   vi.spyOn(api, 'accounts').mockImplementation(async (params = {}) => {
-    const filtered = stored.filter(account => (!params.platform || account.platform === params.platform)
+    const filtered = stored.filter(account => (!params.pluginKey || account.pluginKey === params.pluginKey)
+      && (!params.platform || account.platform === params.platform)
       && (!params.state || params.state === 'Active')
       && (!params.keyword || account.label?.includes(params.keyword)))
     const page = params.page ?? 1
     const pageSize = params.pageSize ?? 20
     return { items: filtered.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: filtered.length, totalPages: Math.ceil(filtered.length / pageSize) }
   })
-  vi.spyOn(api, 'platforms').mockResolvedValue([])
+  vi.spyOn(api, 'platforms').mockResolvedValue(platforms)
   vi.spyOn(api, 'deleteAccount').mockImplementation(async (id, pluginKey) => {
     stored = stored.filter(account => account.id !== id || account.pluginKey !== pluginKey)
   })
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  view = mount(AccountsPage, { global: {
+  view = mount(AccountsPage, { props: { pluginKey }, global: {
     plugins: [[VueQueryPlugin, { queryClient: client }]],
     renderStubDefaultSlot: true,
-    stubs: Object.fromEntries(['NForm', 'NFormItem', 'NInput', 'NModal', 'NPagination', 'NSelect', 'ResponsiveFilterPanel'].map(name => [name, true])),
+    stubs: Object.fromEntries(['NForm', 'NFormItem', 'NInput', 'NModal', 'NPagination', 'NSelect', 'ResponsiveFilterPanel', 'RouterLink'].map(name => [name, true])),
   } })
   await flushPromises()
   return view
 }
+
+const platformFixture = (name: string, pluginKey: string, credentialKinds?: string[], enabled = true): Platform => ({ name, displayName: name, pluginKey, credentialKinds, enabled, probeEndpoint: null })
+const formSelect = (placeholder: string) => view!.findAllComponents(NSelect).find(select => select.props('placeholder') === placeholder)!
+const action = (label: string) => view!.findAllComponents(NButton).find(button => button.text() === label)!
+
+describe('按插件配置账号', () => {
+  it('只在一个实际平台可用时预选；多平台手动选择，按逐平台声明保存', async () => {
+    await render([], [platformFixture('one', 'package', ['OAuth']), platformFixture('two', 'package', ['Cookie']),
+      platformFixture('elsewhere', 'other'), platformFixture('off', 'package', [], false)], 'package')
+    expect(api.accounts).toHaveBeenCalledWith(expect.objectContaining({ pluginKey: 'package' }))
+    await action('新增账号').trigger('click')
+    const platform = formSelect('请选择实际平台')
+    const kinds = formSelect('先选择平台')
+    expect(platform.props('value')).toBeNull()
+    expect(platform.props('options')!.map(option => option.value)).toEqual(['one', 'two'])
+    expect(action('保存账号').props('disabled')).toBe(true)
+    platform.vm.$emit('update:value', 'one')
+    await flushPromises()
+    expect(kinds.props('options')!.map(option => option.value)).toEqual(['oauth'])
+    platform.vm.$emit('update:value', 'two')
+    await flushPromises()
+    expect(kinds.props('options')!.map(option => option.value)).toEqual(['cookie'])
+    const save = vi.spyOn(api, 'saveAccount').mockResolvedValue(accounts[0])
+    view!.findAllComponents(NInput).at(-1)!.vm.$emit('update:value', 'fixture')
+    await action('保存账号').trigger('click')
+    expect(save).toHaveBeenCalledWith('two', expect.objectContaining({ credentialKind: 'cookie', credential: { cookie: 'fixture' } }))
+  })
+
+  it('未声明类型保留手工录入；账号原有类型即使不再声明也可以编辑', async () => {
+    await render([accounts[0]], [platformFixture('only', 'legacy'), platformFixture(accounts[0].platform, accounts[0].pluginKey, ['Cookie'])], 'legacy')
+    await action('新增账号').trigger('click')
+    expect(formSelect('请选择实际平台').props('value')).toBe('only')
+    expect(formSelect('先选择平台').props('options')).toHaveLength(6)
+    await view!.setProps({ pluginKey: accounts[0].pluginKey })
+    await flushPromises()
+    await view!.get('tbody').findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+    expect(formSelect('先选择平台').props('options')!.map(option => option.value)).toEqual(['apiKey', 'cookie'])
+    expect(formSelect('先选择平台').props('value')).toBe('apiKey')
+  })
+
+  it('没有可用平台时引导插件管理，不允许保存到假平台', async () => {
+    const page = await render([], [platformFixture('disabled', 'empty', [], false)], 'empty')
+    expect(page.text()).toContain('前往插件管理')
+    expect(action('新增账号').props('disabled')).toBe(true)
+    expect(page.getComponent(NModal).props('show')).toBe(false)
+  })
+})
 
 function batchDelete() {
   return view!.findAllComponents(NButton).find(button => button.text() === '批量删除')!

@@ -1,4 +1,5 @@
 import { flushPromises, shallowMount, type VueWrapper } from '@vue/test-utils'
+import { NSelect } from 'naive-ui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/services/api'
 import TestPage from './TestPage.vue'
@@ -19,6 +20,20 @@ afterEach(() => {
   revokeObjectURL.mockClear()
 })
 
+function render(requestedModel?: string) {
+  wrapper = shallowMount(TestPage, {
+    props: { requestedModel },
+    global: {
+      renderStubDefaultSlot: true,
+      stubs: { Button: {
+        props: ['disabled'], emits: ['click'],
+        template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
+      } },
+    },
+  })
+  return wrapper
+}
+
 describe('测试窗口', () => {
   it.each([
     [200, '{ "choices": [{"message": {"content": "**不要渲染 Markdown**"}}], "id": 9007199254740993 }\n',
@@ -32,18 +47,7 @@ describe('测试窗口', () => {
     vi.spyOn(api, 'models').mockResolvedValue({ data: [{ id: 'test', displayName: 'test' }] })
     vi.spyOn(api, 'rawApiKey').mockResolvedValue({ key: 'test-key' })
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(status === 204 ? null : body, { status })))
-    wrapper = shallowMount(TestPage, {
-      global: {
-        renderStubDefaultSlot: true,
-        stubs: {
-          Button: {
-            props: ['disabled'],
-            emits: ['click'],
-            template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
-          },
-        },
-      },
-    })
+    wrapper = render()
     await flushPromises()
     await wrapper.get('button').trigger('click')
     await flushPromises()
@@ -64,18 +68,7 @@ describe('测试窗口', () => {
       contentType: 'audio/mpeg',
       audio: { url: 'blob:speech', size: 2048 },
     })
-    wrapper = shallowMount(TestPage, {
-      global: {
-        renderStubDefaultSlot: true,
-        stubs: {
-          Button: {
-            props: ['disabled'],
-            emits: ['click'],
-            template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
-          },
-        },
-      },
-    })
+    wrapper = render()
     await flushPromises()
     await wrapper.get('button').trigger('click')
     await flushPromises()
@@ -89,5 +82,40 @@ describe('测试窗口', () => {
     wrapper.unmount()
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:speech')
     wrapper = undefined
+  })
+
+  it('精确预选链接中的模型，只有点击发送时才调用模型', async () => {
+    const target = 'proxy/model/b'
+    vi.spyOn(api, 'models').mockResolvedValue({ data: [{ id: 'first', displayName: 'first' }, { id: target, displayName: 'B' }] })
+    const key = vi.spyOn(api, 'rawApiKey').mockResolvedValue({ key: 'test-key' })
+    const send = vi.spyOn(api, 'v1Request').mockResolvedValue({ status: 200, body: '{}', contentType: 'application/json', audio: null })
+    const page = render(target)
+    await flushPromises()
+    expect(page.findAllComponents(NSelect)[1]!.props('value')).toBe(target)
+    expect(key).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    await page.get('button').trigger('click')
+    await flushPromises()
+    expect(send).toHaveBeenCalledWith('/v1/chat/completions', expect.objectContaining({ model: target }), 'test-key')
+  })
+
+  it('隐藏或下线的模型不改选首项，能手动改测映射名', async () => {
+    vi.spyOn(api, 'models').mockResolvedValue({ data: [{ id: 'some-alias', displayName: 'Alias' }] })
+    vi.spyOn(api, 'rawApiKey').mockResolvedValue({ key: 'test-key' })
+    const send = vi.spyOn(api, 'v1Request').mockResolvedValue({ status: 200, body: '{}', contentType: 'application/json', audio: null })
+    const page = render('hidden/original')
+    await flushPromises()
+    const select = page.findAllComponents(NSelect)[1]!
+    const sendButton = page.findAll('button').find(button => button.text() === '发送测试请求')!
+    expect(select.props('value')).toBe('')
+    expect(page.text()).toContain('hidden/original')
+    expect(page.text()).toContain('未自动替换')
+    expect(sendButton.element.disabled).toBe(true)
+    expect(send).not.toHaveBeenCalled()
+    select.vm.$emit('update:value', 'some-alias')
+    await flushPromises()
+    await sendButton.trigger('click')
+    await flushPromises()
+    expect(send).toHaveBeenCalledWith('/v1/chat/completions', expect.objectContaining({ model: 'some-alias' }), 'test-key')
   })
 })

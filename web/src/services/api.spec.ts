@@ -14,6 +14,17 @@ it('总览读取持久化指标接口并传递本地时区，保留真实的累�
   expect(fetchMock.mock.calls[0]![0]).toBe('/api/admin/dashboard?timezone=Asia%2FShanghai')
 })
 
+it('定向刷新只提交指定平台，缺少逐平台结果不能报告成功', async () => {
+  const platformResults = [{ platform: 'demo wifi', modelCount: 0, error: null }]
+  const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ models: [], platformResults })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ models: [] })))
+  vi.stubGlobal('fetch', fetchMock)
+  expect((await api.refreshModelPlaza('demo wifi')).platformResults).toEqual(platformResults)
+  expect(fetchMock.mock.calls[0]![0]).toBe('/api/admin/model-plaza/refresh?platform=demo+wifi')
+  expect(fetchMock.mock.calls[0]![1].method).toBe('POST')
+  await expect(api.refreshModelPlaza()).rejects.toThrow('逐平台模型查询结果')
+})
+
 describe('测试窗口原始响应', () => {
   it.each([
     [200, '{ "id": 9007199254740993, "content": "**原始内容**" }\n'],

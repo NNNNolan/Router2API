@@ -182,7 +182,7 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
             archiveBytes.Position = 0;
             using (var zip = new ZipArchive(archiveBytes, ZipArchiveMode.Read, leaveOpen: true))
                 await ExtractAsync(zip, work, entry.Id, token);
-            await catalog.InstallPackageAsync(entry, Path.Combine(work, entry.Id), token);
+            await InstallPreparedPackageAsync(Path.Combine(work, entry.Id), entry, token);
         }
         finally { if (Directory.Exists(work)) Directory.Delete(work, recursive: true); }
     }

@@ -283,6 +283,7 @@ public sealed class JsPluginTests
         var first = catalog.Get("js-test")!;
         first.State.Should().Be("Active");
         first.Runtime.Should().Be("jint");
+        PluginCatalog.GetDeclaredCredentialKinds(platforms.Get("js-test")!.Terminal).Should().Equal("ApiKey");
         catalog.GetMainPage("js-test")!.Html.Should().Contain("JS test page");
         var result = await platforms.Get("js-test")!.Terminal.InvokeAsync(Attempt());
         result.Response.Completion!.Content.Should().Be("ok");
@@ -401,6 +402,17 @@ public sealed class JsPluginTests
         var result = await terminal.InvokeAsync(attempt);
         result.Response.StatusCode.Should().Be(413);
         result.Response.Error.Should().Contain("MiB");
+    }
+
+    [TestMethod]
+    public void AdminCredentialKindsUseSelectedJsPlatformWithoutInventingDeclarations()
+    {
+        var manifest = Manifest() with { Platforms = [new() { Name = "first", CredentialKinds = ["Cookie"] }, new() { Name = "second" }] };
+        using var first = CreateTerminal("export function invoke() {}", manifest.ForPlatform(manifest.Platforms[0]));
+        using var second = CreateTerminal("export function invoke() {}", manifest.ForPlatform(manifest.Platforms[1]));
+        PluginCatalog.GetDeclaredCredentialKinds(first).Should().Equal("Cookie");
+        PluginCatalog.GetDeclaredCredentialKinds(second).Should().BeEmpty();
+        second.Manifest.Platform.CredentialKinds.Should().Equal("ApiKey");
     }
 
     private static JsPluginManifest Manifest() => new()

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Router.Contracts.Host;
 using Router.Infrastructure.Persistence;
 
 namespace Router.Infrastructure.Services;
@@ -16,7 +17,18 @@ public sealed record ModelMapping(string Id, string Name, bool Enabled, IReadOnl
 /// <param name="CooldownSeconds">冷却秒数；零表示不冷却。</param>
 /// <param name="HideFromModelList">是否从公开模型列表隐藏此目标的原始模型；不影响调用或映射名。</param>
 public sealed record ModelMappingTarget(string PluginKey, string Platform, string Model, bool Enabled = true,
-    int? RetryCount = null, int FailureThreshold = 3, int CooldownSeconds = 300, bool HideFromModelList = false);
+    int? RetryCount = null, int FailureThreshold = 3, int CooldownSeconds = 300, bool HideFromModelList = false)
+{
+    public PlatformRegistration? ResolvePlatform(IPlatformRegistry platforms, out string? unavailableReason)
+    {
+        var registration = platforms.Get(Platform);
+        unavailableReason = !Enabled ? "targetDisabled"
+            : registration is null ? "platformMissing"
+            : !registration.PluginKey.Equals(PluginKey, StringComparison.OrdinalIgnoreCase) ? "pluginMismatch"
+            : !registration.Enabled ? "platformDisabled" : null;
+        return unavailableReason is null ? registration : null;
+    }
+}
 
 /// <summary>将整条映射原子保存为一行，数组顺序即调用顺序；每次请求读取独立快照。</summary>
 public sealed class ModelMappingStore(SqlSugarDatabase database, ModelMappingHealth health)
@@ -45,6 +57,29 @@ public sealed class ModelMappingStore(SqlSugarDatabase database, ModelMappingHea
     /// <returns>包含稳定 ID 的持久化快照。</returns>
     public ModelMapping Save(ModelMapping mapping)
     {
+        var draft = NormalizeDraft(mapping);
+        var creating = string.IsNullOrEmpty(draft.Id);
+        lock (_writeGate)
+        {
+            using var db = database.CreateClient();
+            var key = draft.Name.ToUpperInvariant();
+            if (db.Queryable<ModelMappingEntity>().Any(row => row.NameKey == key && row.Id != draft.Id))
+                throw new InvalidOperationException("对外模型名已存在。");
+            var saved = creating ? draft with { Id = Guid.NewGuid().ToString("N") } : draft;
+            var row = new ModelMappingEntity
+            {
+                Id = saved.Id, Name = saved.Name, NameKey = key, Enabled = saved.Enabled,
+                TargetsJson = JsonSerializer.Serialize(saved.Targets)
+            };
+            if (creating) db.Insertable(row).ExecuteCommand();
+            else if (db.Updateable(row).ExecuteCommand() == 0) throw new KeyNotFoundException("映射不存在。");
+            health.RetainTargets(saved);
+            return saved;
+        }
+    }
+
+    public static ModelMapping NormalizeDraft(ModelMapping mapping)
+    {
         ArgumentNullException.ThrowIfNull(mapping);
         var name = mapping.Name?.Trim() ?? "";
         if (!IsValidName(name))
@@ -64,27 +99,9 @@ public sealed class ModelMappingStore(SqlSugarDatabase database, ModelMappingHea
             throw new ArgumentException("同一个插件、平台和模型不能重复添加。");
         if (mapping.Enabled && !targets.Any(target => target.Enabled))
             throw new ArgumentException("启用的映射至少需要一个启用的目标。");
-        var creating = string.IsNullOrEmpty(mapping.Id);
-        if (!creating && !Guid.TryParseExact(mapping.Id, "N", out _))
+        if (!string.IsNullOrEmpty(mapping.Id) && !Guid.TryParseExact(mapping.Id, "N", out _))
             throw new ArgumentException("映射 ID 无效。");
-
-        lock (_writeGate)
-        {
-            using var db = database.CreateClient();
-            var key = name.ToUpperInvariant();
-            if (db.Queryable<ModelMappingEntity>().Any(row => row.NameKey == key && row.Id != mapping.Id))
-                throw new InvalidOperationException("对外模型名已存在。");
-            var saved = new ModelMapping(creating ? Guid.NewGuid().ToString("N") : mapping.Id, name, mapping.Enabled, targets);
-            var row = new ModelMappingEntity
-            {
-                Id = saved.Id, Name = saved.Name, NameKey = key, Enabled = saved.Enabled,
-                TargetsJson = JsonSerializer.Serialize(targets)
-            };
-            if (creating) db.Insertable(row).ExecuteCommand();
-            else if (db.Updateable(row).ExecuteCommand() == 0) throw new KeyNotFoundException("映射不存在。");
-            health.RetainTargets(saved);
-            return saved;
-        }
+        return mapping with { Name = name, Targets = targets };
     }
 
     /// <summary>删除指定映射，返回是否存在该映射。</summary>

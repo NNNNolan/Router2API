@@ -25,9 +25,8 @@ public sealed partial class PluginReleaseService
             var package = Path.Combine(work, "package");
             using (var zip = ZipFile.OpenRead(archivePath))
                 await ExtractPackageAsync(zip, package, UploadPrefix(zip), token);
-            var entry = await InspectUploadAsync(package, token);
             var state = await ReadStateAsync(token);
-            await catalog.InstallPackageAsync(entry, package, token, activate: true);
+            var entry = await InstallPreparedPackageAsync(package, null, token);
             // 本地包替换后不再冒充原 GitHub 发行版；保留已订阅仓库本身。
             if (state.Installations.RemoveAll(item => item.PluginId.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)) > 0)
                 await WriteStateAsync(state, token);
@@ -51,7 +50,23 @@ public sealed partial class PluginReleaseService
         return folders[0] + "/";
     }
 
-    internal static async Task<PluginReleaseEntry> InspectUploadAsync(string package, CancellationToken token)
+    internal async Task<PluginReleaseEntry> InstallPreparedPackageAsync(string package, PluginReleaseEntry? release, CancellationToken token)
+    {
+        var actual = await InspectPackageAsync(package, token);
+        if (release is not null && (release.Id != actual.Id || release.Runtime != actual.Runtime || !MatchesVersion(release, actual)))
+            throw new InvalidDataException("Plugin id, runtime or version does not match the release index.");
+        await catalog.InstallPackageAsync(release is null ? actual : release with { Version = actual.Version }, package, token, activate: release is null);
+        return actual;
+    }
+
+    private static bool MatchesVersion(PluginReleaseEntry release, PluginReleaseEntry actual)
+    {
+        if (release.Version == actual.Version) return true;
+        return actual.Runtime == "dotnet" && Version.TryParse(release.Version, out var version)
+            && new Version(version.Major, version.Minor, Math.Max(0, version.Build), Math.Max(0, version.Revision)).ToString() == actual.Version;
+    }
+
+    private static async Task<PluginReleaseEntry> InspectPackageAsync(string package, CancellationToken token)
     {
         string? id = null, name = null, description = null, version = null, runtime = null;
         var manifestPath = Path.Combine(package, "plugin.json");
@@ -83,7 +98,7 @@ public sealed partial class PluginReleaseService
             if (Directory.EnumerateFiles(package, "*.dll").Any(path => ReadAssemblyIdentity(path) is not null))
                 throw new InvalidDataException("ZIP mixes JavaScript and C# plugin entries.");
             // 验证 JS 清单和文件边界，不运行任何插件代码。
-            try { _ = await JsPluginPackage.ReadAsync(package, id!, token); }
+            try { (await JsPluginPackage.ReadAsync(package, id!, token)).PrepareModule(); }
             catch (Exception exception) when (exception is JsonException or FileNotFoundException or DirectoryNotFoundException)
             { throw new InvalidDataException("JS plugin manifest or required assets are invalid.", exception); }
         }
@@ -104,7 +119,7 @@ public sealed partial class PluginReleaseService
                 throw new InvalidDataException("Manifest id does not match the assembly PluginKey.");
             id = candidate.Id;
             runtime = "dotnet";
-            version ??= candidate.Version;
+            version = candidate.Version;
             // 补齐无清单的 C# 包，并记录主程序集，避免多个依赖 DLL 导致 loader 无法识别入口。
             var manifest = File.Exists(manifestPath)
                 ? JsonNode.Parse(await File.ReadAllTextAsync(manifestPath, token))!.AsObject()
@@ -137,33 +152,54 @@ public sealed partial class PluginReleaseService
                 if ((type.Attributes & TypeAttributes.Abstract) != 0) continue;
                 foreach (var attributeHandle in type.GetCustomAttributes())
                 {
-                    var attribute = metadata.GetCustomAttribute(attributeHandle);
-                    if (attribute.Constructor.Kind != HandleKind.MemberReference) continue;
-                    var constructor = metadata.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
-                    if (constructor.Parent.Kind != HandleKind.TypeReference) continue;
-                    var reference = metadata.GetTypeReference((TypeReferenceHandle)constructor.Parent);
-                    if (metadata.GetString(reference.Namespace) != "Router.Contracts.Plugins"
-                        || metadata.GetString(reference.Name) != "PlatformAdapterAttribute") continue;
-                    var blob = metadata.GetBlobReader(attribute.Value);
-                    if (blob.ReadUInt16() != 1) throw new InvalidDataException("Invalid PlatformAdapter attribute.");
+                    if (ReadAttribute(metadata, attributeHandle, "PlatformAdapterAttribute") is not { } blob) continue;
                     var id = blob.ReadSerializedString();
-                    var count = blob.ReadUInt16();
-                    for (var index = 0; index < count; index++)
-                    {
-                        if (blob.ReadByte() is not (0x53 or 0x54) || blob.ReadByte() != 0x0e)
-                            throw new InvalidDataException("Unsupported PlatformAdapter attribute field.");
-                        var key = blob.ReadSerializedString();
-                        var value = blob.ReadSerializedString();
-                        if (key == "PluginKey") id = value;
-                    }
+                    var fields = ReadProperties(blob);
+                    if (fields.TryGetValue("PluginKey", out var pluginKey)) id = pluginKey;
                     if (!SafeId(id ?? "")) throw new InvalidDataException("Assembly contains an invalid PluginKey.");
                     ids.Add(id!);
                 }
             }
             if (ids.Count == 0) return null;
             if (ids.Count != 1) throw new InvalidDataException("All platforms in a package must use the same PluginKey.");
-            return (ids.Single(), metadata.GetAssemblyDefinition().Version.ToString());
+            var assembly = metadata.GetAssemblyDefinition();
+            foreach (var handle in assembly.GetCustomAttributes())
+            {
+                if (ReadAttribute(metadata, handle, "PluginContractAttribute") is not { } blob) continue;
+                var fields = ReadProperties(blob);
+                DotNetPackageLoader.ValidateContractRange(fields.GetValueOrDefault("MinVersion"), fields.GetValueOrDefault("MaxVersion"));
+            }
+            return (ids.Single(), assembly.Version.ToString());
         }
         catch (BadImageFormatException) { return null; }
+    }
+
+    private static BlobReader? ReadAttribute(MetadataReader metadata, CustomAttributeHandle handle, string name)
+    {
+        var attribute = metadata.GetCustomAttribute(handle);
+        if (attribute.Constructor.Kind != HandleKind.MemberReference) return null;
+        var constructor = metadata.GetMemberReference((MemberReferenceHandle)attribute.Constructor);
+        if (constructor.Parent.Kind != HandleKind.TypeReference) return null;
+        var type = metadata.GetTypeReference((TypeReferenceHandle)constructor.Parent);
+        if (!metadata.StringComparer.Equals(type.Namespace, "Router.Contracts.Plugins") || !metadata.StringComparer.Equals(type.Name, name)
+            || type.ResolutionScope.Kind != HandleKind.AssemblyReference
+            || !metadata.StringComparer.Equals(metadata.GetAssemblyReference((AssemblyReferenceHandle)type.ResolutionScope).Name, "Router.Contracts")) return null;
+        var blob = metadata.GetBlobReader(attribute.Value);
+        if (blob.ReadUInt16() != 1) throw new InvalidDataException("Invalid plugin attribute.");
+        return blob;
+    }
+
+    private static Dictionary<string, string?> ReadProperties(BlobReader blob)
+    {
+        var fields = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var count = blob.ReadUInt16();
+        for (var index = 0; index < count; index++)
+        {
+            if (blob.ReadByte() is not (0x53 or 0x54) || blob.ReadByte() != 0x0e)
+                throw new InvalidDataException("Unsupported plugin attribute field.");
+            var name = blob.ReadSerializedString() ?? throw new InvalidDataException("Missing plugin attribute field name.");
+            fields.Add(name, blob.ReadSerializedString());
+        }
+        return fields;
     }
 }

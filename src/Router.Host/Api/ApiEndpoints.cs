@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Security.Cryptography;
 using System.Reflection;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Router.Contracts.Domain;
 using Router.Contracts.Host;
@@ -72,8 +73,7 @@ public static class ApiEndpoints
         app.MapPost("/api/admin/proxy-subscriptions/{id}/refresh", RefreshSubscriptionAsync);
 
         app.MapGet("/api/admin/plugins", (IPluginCatalog catalog) => Results.Ok(catalog.All));
-        app.MapPost("/api/admin/plugins/reload", ReloadPluginsAsync);
-        app.MapPost("/api/admin/plugins/{name}/reload", ReloadPluginAsync);
+        MapPluginReloadEndpoints(app);
         app.MapPost("/api/admin/plugins/{pluginKey}/state", SetPluginStateAsync);
         app.MapGet("/api/admin/plugins/{pluginKey}/manifest", GetPluginManifest);
         app.MapGet("/api/admin/plugins/{pluginKey}/page", GetPluginPage);
@@ -162,44 +162,58 @@ public static class ApiEndpoints
         CancellationToken cancellationToken)
         => Results.Ok((await catalog.ListAsync(platform, cancellationToken)));
 
-    private static async Task<IResult> GetModelPlazaAsync(
+    private static Task<IResult> GetModelPlazaAsync(
         IModelCatalog modelCatalog,
         IModelMetadataCatalog metadataCatalog,
         IPlatformRegistry platforms,
         CancellationToken cancellationToken)
-    {
-        var pluginModels = await modelCatalog.ListAsync(cancellationToken);
-        var metadata = await ReadModelMetadataAsync(metadataCatalog, forceRefresh: false, cancellationToken);
-        return Results.Ok(ToModelPlazaDto(pluginModels, metadata, platforms));
-    }
+        => ReadModelPlazaAsync(modelCatalog, metadataCatalog, platforms, false, null, cancellationToken);
 
-    private static async Task<IResult> RefreshModelPlazaAsync(
+    internal static Task<IResult> RefreshModelPlazaAsync(
         IModelCatalog modelCatalog,
         IModelMetadataCatalog metadataCatalog,
         IPlatformRegistry platforms,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? platform = null)
+        => ReadModelPlazaAsync(modelCatalog, metadataCatalog, platforms, true, platform, cancellationToken);
+
+    private sealed record PlatformModelResult(string Platform, int? ModelCount, string? Error);
+
+    private static async Task<IResult> ReadModelPlazaAsync(
+        IModelCatalog modelCatalog, IModelMetadataCatalog metadataCatalog, IPlatformRegistry platforms,
+        bool refresh, string? platform, CancellationToken cancellationToken)
     {
-        var results = await Task.WhenAll(
-            platforms.All
-                .Where(platform => platform.Enabled)
-                .Select(async platform =>
-                {
-                    try
-                    {
-                        var models = await modelCatalog.RefreshAsync(platform.Name, cancellationToken);
-                        return models.Select(model => model with { Id = $"{platform.Name}/{model.Id}" }).ToArray();
-                    }
-                    catch (Exception) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        return [];
-                    }
-                }));
+        cancellationToken.ThrowIfCancellationRequested();
+        IEnumerable<PlatformRegistration> selected = platforms.All.Where(item => item.Enabled);
+        if (platform is not null)
+        {
+            if (platforms.Get(platform) is not { Enabled: true } registration)
+                return Results.NotFound(new { error = "该平台不存在或已停用，请刷新全部平台" });
+            selected = [registration];
+        }
+
+        var results = await Task.WhenAll(selected.Select(async registration =>
+        {
+            var name = registration.Name;
+            try
+            {
+                var models = refresh ? await modelCatalog.RefreshAsync(name, cancellationToken)
+                    : await modelCatalog.ListAsync(name, cancellationToken);
+                var prefixed = models.Select(model => model with { Id = $"{name}/{model.Id}" }).ToArray();
+                return (Models: prefixed, Result: new PlatformModelResult(name, prefixed.Length, null));
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                var error = exception is TimeoutException ? "查询超时" : "模型查询失败，请检查插件配置或宿主日志";
+                return (Models: Array.Empty<ModelDescriptor>(), Result: new PlatformModelResult(name, null, error));
+            }
+        }));
 
         cancellationToken.ThrowIfCancellationRequested();
-        // 直接使用本轮刷新结果，避免无缓存或失败插件被再次调用并再等一轮超时。
-        var pluginModels = results.SelectMany(models => models).ToArray();
-        var metadata = await ReadModelMetadataAsync(metadataCatalog, forceRefresh: true, cancellationToken);
-        return Results.Ok(ToModelPlazaDto(pluginModels, metadata, platforms));
+        var pluginModels = results.SelectMany(item => item.Models).ToArray();
+        var metadata = await ReadModelMetadataAsync(metadataCatalog, refresh && platform is null, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Results.Ok(ToModelPlazaDto(pluginModels, metadata, platforms, results.Select(item => item.Result).ToArray()));
     }
 
     private static async Task<IResult> RefreshModelMetadataAsync(
@@ -240,9 +254,13 @@ public static class ApiEndpoints
         string? platform,
         string? model,
         string? keyword,
+        RequestLogOutcome? outcome,
         RequestLogStore logs,
         CancellationToken cancellationToken)
-        => Results.Ok(await logs.QueryAdminAsync(
+    {
+        if (outcome.HasValue && !Enum.IsDefined(outcome.Value))
+            return Results.BadRequest(new { error = "Unknown request log outcome." });
+        return Results.Ok(await logs.QueryAdminAsync(
             new RequestLogQuery(
                 page ?? 1,
                 pageSize ?? 20,
@@ -251,7 +269,8 @@ public static class ApiEndpoints
                 platform,
                 model,
                 keyword),
-            cancellationToken));
+            outcome, cancellationToken));
+    }
 
     private static async Task<IResult> GetDashboardMetricsAsync(string? timezone, DashboardMetricsService dashboard,
         IRealtimeMetrics metrics, CancellationToken cancellationToken)
@@ -483,20 +502,33 @@ public static class ApiEndpoints
         return Results.Accepted($"/api/admin/proxy-subscriptions/{id}", new { queued = true });
     }
 
-    private static async Task<IResult> ReloadPluginsAsync(
-        IPluginCatalog catalog,
-        CancellationToken cancellationToken)
+    internal static void MapPluginReloadEndpoints(WebApplication app)
     {
-        await catalog.ReloadAsync(null, cancellationToken);
-        return Results.Ok(catalog.All);
+        app.MapPost("/api/admin/plugins/reload", ([FromServices] IPluginCatalog catalog, [FromQuery] bool? details, CancellationToken token)
+            => ReloadPluginsAsync(null, catalog, details, token));
+        app.MapPost("/api/admin/plugins/{name}/reload", ReloadPluginsAsync);
     }
 
-    private static async Task<IResult> ReloadPluginAsync(
-        string name,
-        IPluginCatalog catalog,
+    private static async Task<IResult> ReloadPluginsAsync(
+        [FromRoute] string? name,
+        [FromServices] IPluginCatalog catalog,
+        [FromQuery] bool? details,
         CancellationToken cancellationToken)
     {
-        await catalog.ReloadAsync(name, cancellationToken);
+        if (catalog is PluginCatalog host)
+        {
+            var results = await host.ReloadWithResultsAsync(name, cancellationToken);
+            if (name is not null && results.Count == 0) return Results.NotFound();
+            if (details == true) return Results.Ok(results);
+            if (results.Any(result => result.Outcome == "failed"))
+                return Results.Conflict(new { error = "有插件重载失败。", results });
+        }
+        else
+        {
+            if (details == true) return Results.Json(new { error = "当前目录服务不支持逐包重载结果。" }, statusCode: 501);
+            await catalog.ReloadAsync(name, cancellationToken);
+        }
+        if (name is null) return Results.Ok(catalog.All);
         return catalog.Get(name) is { } plugin ? Results.Ok(plugin) : Results.NotFound();
     }
 
@@ -922,9 +954,7 @@ public static class ApiEndpoints
         IPlatformRegistry platforms,
         CancellationToken cancellationToken)
     {
-        bool IsAvailable(ModelMappingTarget target) => target.Enabled
-            && platforms.Get(target.Platform) is { Enabled: true } registration
-            && registration.PluginKey.Equals(target.PluginKey, StringComparison.OrdinalIgnoreCase);
+        bool IsAvailable(ModelMappingTarget target) => target.ResolvePlatform(platforms, out _) is not null;
         var activeMappings = mappings.List().Where(mapping => mapping.Enabled).ToArray();
         var hiddenModels = activeMappings.SelectMany(mapping => mapping.Targets)
             .Where(target => target.HideFromModelList && IsAvailable(target))
@@ -967,6 +997,7 @@ public static class ApiEndpoints
             name = registration.Name,
             pluginKey = registration.PluginKey,
             displayName = registration.DisplayName,
+            credentialKinds = PluginCatalog.GetDeclaredCredentialKinds(registration.Terminal),
             probeEndpoint = registration.ProbeEndpoint,
             enabled = registration.Enabled
         };
@@ -974,7 +1005,8 @@ public static class ApiEndpoints
     private static object ToModelPlazaDto(
         IReadOnlyList<ModelDescriptor> pluginModels,
         ModelMetadataSnapshot snapshot,
-        IPlatformRegistry platforms)
+        IPlatformRegistry platforms,
+        IReadOnlyList<PlatformModelResult> platformResults)
     {
         DateTimeOffset? updatedAt = snapshot.UpdatedAt == DateTimeOffset.MinValue
             ? null
@@ -1027,6 +1059,7 @@ public static class ApiEndpoints
         {
             updatedAt,
             source = snapshot.Models.Count > 0 ? "plugins + models.dev" : "plugins",
+            platformResults,
             models
         };
     }
@@ -1181,9 +1214,11 @@ public static class ApiEndpoints
     private static Credential? ParseCredential(JsonElement body)
     {
         if (body.ValueKind != JsonValueKind.Object) return null;
-        var credential = ReadObject(body, "credential", "credentials") ?? body;
+        var nested = ReadObject(body, "credential", "credentials");
+        var credential = nested ?? body;
         var kind = Normalize(ReadString(body, "credentialKind", "credential_kind", "credentialType", "credential_type")
             ?? ReadString(credential, "kind", "credentialKind", "type"));
+        if (kind == "custom") return ParseCustomCredential(credential, nested.HasValue);
         var apiKey = ReadCredentialString(body, credential, "apiKey", "api_key", "key");
         if (kind is "apikey" or "key" || apiKey is not null)
             return new ApiKeyCredential(apiKey ?? string.Empty);
@@ -1223,12 +1258,18 @@ public static class ApiEndpoints
         if (kind == "cookie" || cookie is not null)
             return new CookieCredential(cookie ?? string.Empty);
 
-        var fields = credential.ValueKind == JsonValueKind.Object
-            ? credential.EnumerateObject()
-                .Where(property => Normalize(property.Name) is not ("id" or "label" or "platform" or "credentialkind"))
-                .Where(property => property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
-                .ToDictionary(property => property.Name, property => (string?)property.Value.ToString(), StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        return ParseCustomCredential(credential, nested.HasValue);
+    }
+
+    private static CustomCredential? ParseCustomCredential(JsonElement credential, bool nested)
+    {
+        var fields = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in credential.EnumerateObject())
+        {
+            if (!nested && Normalize(property.Name) is "id" or "label" or "displayname" or "platform" or "credentialkind" or "credentialtype") continue;
+            if (property.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)) return null;
+            if (!fields.TryAdd(property.Name, property.Value.ToString())) return null;
+        }
         return fields.Count > 0 ? new CustomCredential(fields) : null;
     }
 

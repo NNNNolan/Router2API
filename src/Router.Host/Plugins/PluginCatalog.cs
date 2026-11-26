@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
@@ -9,10 +10,13 @@ using Router.Contracts.Domain;
 using Router.Contracts.Host;
 using Router.Contracts.Pipeline;
 using Router.Contracts.Plugins;
+using Router.Host.Plugins.JavaScript;
 using Router.Host.Security;
 using Router.Infrastructure.Services;
 
 namespace Router.Host.Plugins;
+
+internal sealed record PluginReloadResult(string PluginKey, string Outcome, string? ActiveVersion, string? Reason);
 
 /// <summary>发现、激活、排空并卸载可回收插件。</summary>
 public sealed class PluginCatalog(
@@ -49,6 +53,13 @@ public sealed class PluginCatalog(
 
     public PluginMainPage? GetMainPage(string pluginKey)
         => _plugins.TryGetValue(pluginKey, out var plugin) ? plugin.MainPage : null;
+
+    internal static IReadOnlyList<string> GetDeclaredCredentialKinds(IPlatformTerminal terminal) => terminal switch
+    {
+        TrackedTerminal tracked => tracked.CredentialKinds,
+        JsPlatformTerminal js => js.Manifest.Platform.HasDeclaredCredentialKinds ? js.Manifest.Platform.CredentialKinds : [],
+        _ => terminal.GetType().GetCustomAttributes<CredentialSchemaAttribute>().Select(schema => schema.Kind.ToString()).Distinct().ToArray()
+    };
 
     public async Task InstallPackageAsync(PluginReleaseEntry entry, string packageDirectory, CancellationToken cancellationToken,
         bool activate = false)
@@ -94,10 +105,8 @@ public sealed class PluginCatalog(
                     await File.WriteAllTextAsync(Path.Combine(DisabledPluginRoot, pluginKey + ".disabled"),
                         JsonSerializer.Serialize(disabled.Descriptor), cancellationToken);
                 }
-                else await LoadDirectoryAsync(pluginKey, target, cancellationToken);
-                if ((!wasDisabled || activate) && (!_plugins.TryGetValue(pluginKey, out var current)
-                    || current.Descriptor.State != "Active" || ReferenceEquals(current, previous)))
-                    throw new InvalidOperationException("Plugin activation failed; previous package restored.");
+                else if (await LoadDirectoryAsync(pluginKey, target, cancellationToken) is { } error)
+                    throw new InvalidOperationException(error);
             }
             catch
             {
@@ -215,8 +224,18 @@ public sealed class PluginCatalog(
         }
     }
 
-    public async Task ReloadAsync(string? name, CancellationToken cancellationToken = default)
+    public Task ReloadAsync(string? name, CancellationToken cancellationToken = default)
+        => ReloadWithResultsAsync(name, cancellationToken);
+
+    internal async Task<IReadOnlyList<PluginReloadResult>> ReloadWithResultsAsync(string? name, CancellationToken cancellationToken)
     {
+        var results = new List<PluginReloadResult>();
+        void Record(string key, string outcome, string? reason = null)
+        {
+            var activeVersion = _plugins.TryGetValue(key, out var current) && current.Descriptor.State == "Active"
+                ? current.Descriptor.Version : null;
+            results.Add(new PluginReloadResult(key, outcome, activeVersion, reason));
+        }
         await _reloadLock.WaitAsync(cancellationToken);
         try
         {
@@ -239,13 +258,24 @@ public sealed class PluginCatalog(
                 if (name is not null && !pluginName.Equals(name, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                if (File.Exists(Path.Combine(DisabledPluginRoot, pluginName + ".disabled")))
+                try
                 {
-                    await KeepDisabledAsync(pluginName, sourceDirectory, cancellationToken);
-                    continue;
-                }
+                    if (File.Exists(Path.Combine(DisabledPluginRoot, pluginName + ".disabled")))
+                    {
+                        await KeepDisabledAsync(pluginName, sourceDirectory, cancellationToken);
+                        if (_plugins[pluginName].Descriptor.State == "Disabled") Record(pluginName, "disabled");
+                        else Record(pluginName, "failed", DrainFailure);
+                        continue;
+                    }
 
-                await LoadDirectoryAsync(pluginName, sourceDirectory, cancellationToken);
+                    var reason = await LoadDirectoryAsync(pluginName, sourceDirectory, cancellationToken);
+                    Record(pluginName, reason is null ? "loaded" : "failed", reason);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogError(exception, "plugin reload file access failed name={PluginName}", pluginName);
+                    Record(pluginName, "failed", "插件文件读写失败，请检查文件及目录权限。");
+                }
             }
 
             foreach (var (pluginName, plugin) in _plugins.ToArray())
@@ -255,10 +285,16 @@ public sealed class PluginCatalog(
                     || installedNames.Contains(pluginName))
                     continue;
 
-                if (!await DrainAndUnloadAsync(plugin, cancellationToken)) continue;
+                if (!await DrainAndUnloadAsync(plugin, cancellationToken))
+                {
+                    Record(pluginName, "failed", DrainFailure);
+                    continue;
+                }
                 _plugins.TryRemove(pluginName, out _);
+                Record(pluginName, "removed");
                 logger.LogInformation("plugin removed name={PluginName}", pluginName);
             }
+            return results;
         }
         finally
         {
@@ -493,21 +529,25 @@ public sealed class PluginCatalog(
         _reloadLock.Dispose();
     }
 
-    private async Task LoadDirectoryAsync(string pluginName, string sourceDirectory, CancellationToken cancellationToken)
+    private const string DrainFailure = "旧版任务或请求未能在限时内结束，请稍后重试。";
+
+    private async Task<string?> LoadDirectoryAsync(string pluginName, string sourceDirectory, CancellationToken cancellationToken)
     {
         var loader = _loaders.FirstOrDefault(item => item.CanLoad(sourceDirectory, pluginName));
         if (loader is null)
         {
             logger.LogWarning("plugin directory has no supported package name={PluginName} path={Path}", pluginName, sourceDirectory);
-            return;
+            return "未找到受支持的插件入口，请检查包结构。";
         }
         var stagingDirectory = Path.Combine(_pluginRoot, ".staging", pluginName,
             DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
         LoadedPlugin? candidate = null;
+        var failure = "插件包加载或校验失败，请检查清单、入口与宿主兼容性。";
         try
         {
             Directory.CreateDirectory(stagingDirectory);
             candidate = await loader.LoadAsync(pluginName, sourceDirectory, stagingDirectory, cancellationToken);
+            failure = "插件声明的平台与其他已加载插件冲突。";
             foreach (var platform in candidate.Platforms)
                 if (platforms.Get(platform.Name) is { } owner
                     && !owner.PluginKey.Equals(candidate.PluginKey, StringComparison.OrdinalIgnoreCase))
@@ -519,10 +559,12 @@ public sealed class PluginCatalog(
             { ModelCacheTtl = item.ModelCacheTtl }).ToArray();
             var runtime = new RuntimePlugin(candidate.Describe(pluginName, stagingDirectory), registrations, tracked,
                 candidate.Endpoints, candidate.MainPage, candidate);
+            failure = "插件启动失败，请检查宿主日志。";
             await candidate.StartAsync(cancellationToken);
 
+            failure = "插件切换失败，请检查宿主日志。";
             if (_plugins.TryGetValue(pluginName, out var previous)
-                && !await DrainAndUnloadAsync(previous, cancellationToken)) return;
+                && !await DrainAndUnloadAsync(previous, cancellationToken)) return DrainFailure;
             foreach (var item in candidate.Platforms)
                 policyRegistry.Set(item.PluginKey, item.Name, item.Configuration.BuiltProxyPolicy, item.Configuration.BuiltAccountPolicy);
             foreach (var registration in registrations)
@@ -533,6 +575,7 @@ public sealed class PluginCatalog(
             _plugins[pluginName] = runtime;
             candidate = null; // 只有校验、启动和旧版本排空均成功后，才移交资源所有权。
             logger.LogInformation("plugin activated name={PluginName} version={Version} path={Path}", pluginName, runtime.Descriptor.Version, stagingDirectory);
+            return null;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
@@ -542,6 +585,7 @@ public sealed class PluginCatalog(
                 _plugins[pluginName] = CreateDisabledRuntime(new PluginDescriptor(pluginName, pluginName, "unknown", "Failed",
                     sourceDirectory, DateTimeOffset.UtcNow, 0)
                 { Runtime = loader.Runtime });
+            return failure;
         }
         finally
         {
@@ -803,6 +847,8 @@ public sealed class PluginCatalog(
         private readonly object _gate = new();
         private readonly IPlatformTerminal _inner = inner;
         private readonly IReadOnlyList<ScheduledTaskRegistration> _scheduledTasks = scheduledTasks;
+
+        public IReadOnlyList<string> CredentialKinds { get; } = GetDeclaredCredentialKinds(inner);
 
         public int InFlight => Volatile.Read(ref _inFlight);
 

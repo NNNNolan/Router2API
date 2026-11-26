@@ -29,6 +29,8 @@ public sealed class ResourceEventLogSink([Microsoft.Extensions.DependencyInjecti
     }
 }
 
+public enum RequestLogOutcome { Success, Failed, Cancelled }
+
 /// <summary>持久化请求日志并提供最近审计记录。</summary>
 public sealed class RequestLogStore([Microsoft.Extensions.DependencyInjection.FromKeyedServices(SqlSugarDatabase.LogsKey)] SqlSugarDatabase database) : ILogSink<RequestLog>, IRequestLogStore
 {
@@ -71,9 +73,13 @@ public sealed class RequestLogStore([Microsoft.Extensions.DependencyInjection.Fr
     }
 
     /// <summary>管理端返回原日志字段及宿主用量来源；旧日志的元数据保持为空。</summary>
-    public async Task<PagedResult<object>> QueryAdminAsync(RequestLogQuery query, CancellationToken cancellationToken = default)
+    public Task<PagedResult<object>> QueryAdminAsync(RequestLogQuery query, CancellationToken cancellationToken = default)
+        => QueryAdminAsync(query, null, cancellationToken);
+
+    public async Task<PagedResult<object>> QueryAdminAsync(RequestLogQuery query, RequestLogOutcome? outcome,
+        CancellationToken cancellationToken = default)
     {
-        var page = await QueryAsync(query, cancellationToken);
+        var page = await QueryAsync(query, outcome, cancellationToken);
         var ids = page.Items.Select(item => item.Id).ToArray();
         using var db = database.CreateClient();
         var metadata = ids.Length == 0 ? new Dictionary<string, string?>() : DailyLogTables.Query<RequestLogEntity>(db, query.FromUtc, query.ToUtc)
@@ -93,6 +99,10 @@ public sealed class RequestLogStore([Microsoft.Extensions.DependencyInjection.Fr
     public Task<PagedResult<RequestLog>> QueryAsync(
         RequestLogQuery query,
         CancellationToken cancellationToken = default)
+        => QueryAsync(query, null, cancellationToken);
+
+    private Task<PagedResult<RequestLog>> QueryAsync(RequestLogQuery query, RequestLogOutcome? outcome,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var page = Math.Max(1, query.Page);
@@ -113,6 +123,13 @@ public sealed class RequestLogStore([Microsoft.Extensions.DependencyInjection.Fr
             source = source.Where(item => item.TraceId.Contains(keyword) || item.Model!.Contains(keyword));
         }
 
+        if (outcome == RequestLogOutcome.Cancelled)
+            source = source.Where(item => item.Cancelled == true);
+        else if (outcome.HasValue)
+        {
+            var success = outcome.Value == RequestLogOutcome.Success;
+            source = source.Where(item => item.Success == success && (item.Cancelled == null || item.Cancelled == false));
+        }
         var total = source.Count();
         var result = source.OrderByDescending(item => item.CreatedAtUtc)
             .Skip((page - 1) * pageSize)

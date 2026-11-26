@@ -17,8 +17,8 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function render() {
-  vi.spyOn(api, 'plugins').mockResolvedValue([])
+async function render(plugins: PluginDescriptor[] = []) {
+  vi.spyOn(api, 'plugins').mockResolvedValue(plugins)
   vi.spyOn(api, 'pluginRepositories').mockResolvedValue([])
   vi.spyOn(api, 'pluginInstallations').mockResolvedValue([])
   const reload = vi.spyOn(api, 'reloadPlugins').mockResolvedValue([])
@@ -47,6 +47,31 @@ async function select(file: File) {
 function submit() {
   return view!.findAll('button').find(button => button.text() === '上传、覆盖并加载')!
 }
+
+describe('插件手动重载', () => {
+  it('分别展示本次失败、仍在服务的旧版本和跳过项', async () => {
+    const reload = await render()
+    reload.mockResolvedValue([
+      { pluginKey: 'one', outcome: 'loaded', activeVersion: '2.0', reason: null },
+      { pluginKey: 'two', outcome: 'failed', activeVersion: '1.0', reason: '入口校验失败' },
+      { pluginKey: 'three', outcome: 'disabled', activeVersion: null, reason: null },
+    ])
+    await view!.findAll('button').find(button => button.text() === '重新加载')!.trigger('click')
+    await flushPromises()
+    expect(view!.text()).toContain('one：已加载')
+    expect(view!.text()).toContain('two：重载失败，仍由旧版 v1.0 提供服务。入口校验失败')
+    expect(view!.text()).toContain('three：已禁用，跳过重载')
+  })
+
+  it('重载单个插件时只提交该 ID', async () => {
+    const reload = await render([{ pluginKey: 'one', name: 'One', state: 'Active', tasks: [] } as unknown as PluginDescriptor])
+    reload.mockResolvedValue([{ pluginKey: 'one', outcome: 'failed', activeVersion: null, reason: '校验失败' }])
+    await view!.findAll('button').find(button => button.text() === '重载此插件')!.trigger('click')
+    await flushPromises()
+    expect(reload).toHaveBeenCalledWith('one')
+    expect(view!.text()).toContain('one：重载失败，无运行版本。校验失败')
+  })
+})
 
 describe('插件 ZIP 上传', () => {
   it('发送文件并刷新列表，不调用全量重载', async () => {
