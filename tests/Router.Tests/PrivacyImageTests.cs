@@ -11,6 +11,7 @@ public sealed class PrivacyImageTests
 {
     // 合法 Base64 字符串，包含会命中银行卡和手机号规则的编码片段；检测器不解码图片。
     private const string ImageData = "iVBORw0KGgoAAAAA4111111111111111AAAA13800138000A";
+    private const string PngDataUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAHHRlU1QA+///4111111111111111AAAA13800138000Ac1U1RAAAAAxJREFUeJxjYGBgAAAABAAB9hc4VQAAAABJRU5ErkJggg==";
 
     [TestMethod]
     [DataRow("warn")]
@@ -85,6 +86,58 @@ public sealed class PrivacyImageTests
         result.OriginalBody!.Value.GetRawText().Should().Contain(ImageData).And.NotContain("person@example.com");
         inspection.Report().Hits.Should().ContainSingle(hit => hit.Category == "email" && hit.Count == 1);
         inspection.RestoreMap.Values.Should().ContainSingle().Which.Should().Be("person@example.com");
+    }
+
+    [TestMethod]
+    public void StructuredChatImageSurvivesRedactionInBothRequestRepresentations()
+    {
+        var escapedUri = PngDataUri.Replace("/", @"\/", StringComparison.Ordinal);
+        using var document = JsonDocument.Parse($$$"""
+            {"model":"demo/model","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"{{{escapedUri}}}"}},
+                {"type":"text","text":"person@example.com"}]}]}
+            """);
+        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("redact")));
+
+        var result = PrivacyRequestGuard.Apply(RequestParser.Parse(document.RootElement), inspection);
+
+        var content = result.OriginalBody!.Value.GetProperty("messages")[0].GetProperty("content");
+        var imageUrl = content[0].GetProperty("image_url").GetProperty("url");
+        imageUrl.GetRawText().Should().Be($"\"{escapedUri}\"");
+        imageUrl.GetString().Should().Be(PngDataUri);
+        var message = result.Messages.Single();
+        var parts = message.ContentParts!;
+        parts[0].ImageUrl.Should().Be(PngDataUri);
+        var text = content[1].GetProperty("text").GetString()!;
+        message.Content.Should().Be(text);
+        parts[1].Text.Should().Be(text);
+        inspection.RestoreMap[text].Should().Be("person@example.com");
+        inspection.Report().Hits.Select(hit => (hit.Category, hit.Count)).Should().Equal(("email", 1));
+    }
+
+    [TestMethod]
+    [DataRow(@"\/", "+")]
+    [DataRow("/", @"\u002B")]
+    public void JsonEscapedImageInToolResultTextSurvivesRedaction(string slash, string plus)
+    {
+        var escapedUri = PngDataUri.Replace("/", slash, StringComparison.Ordinal).Replace("+", plus, StringComparison.Ordinal);
+        var toolOutput = $$"""{"before":"person@example.com","image_url":"{{escapedUri}}","after":"person@example.com"}""";
+        var body = JsonSerializer.SerializeToElement(new
+        {
+            model = "demo/model", messages = new[] { new { role = "tool", tool_call_id = "call", content = toolOutput } }
+        });
+        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("redact")));
+
+        var result = PrivacyRequestGuard.Apply(RequestParser.Parse(body), inspection);
+
+        var text = result.OriginalBody!.Value.GetProperty("messages")[0].GetProperty("content").GetString()!;
+        result.Messages.Single().Content.Should().Be(text);
+        using var output = JsonDocument.Parse(text);
+        output.RootElement.GetProperty("image_url").GetString().Should().Be(PngDataUri);
+        var before = output.RootElement.GetProperty("before").GetString()!;
+        output.RootElement.GetProperty("after").GetString().Should().Be(before);
+        inspection.RestoreMap[before].Should().Be("person@example.com");
+        inspection.Report().Hits.Select(hit => (hit.Category, hit.Count)).Should().Equal(("email", 2));
     }
 
     [TestMethod]

@@ -10,7 +10,8 @@ public sealed class PrivacyInspection(PrivacyPolicy policy, bool skipBlock = fal
     private const int MatchLimit = 1024;
     private const int TextLimit = 16 * 1024 * 1024;
     private static readonly Regex Base64Images = new(
-        @"data:image/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,\s""'<>]+)*;base64,[a-z0-9+/]+={0,2}",
+        """data:image(?:/|\\/|\\u002f)(?:[a-z0-9.+-]|\\u002b)+(?:;[a-z0-9.+-]+=[^;,\s"'<>]+)*;base64,"""
+        + @"(?:[a-z0-9+/]|\\/|\\u002[bf])+(?:=|\\u003d){0,2}",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(500));
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly Dictionary<string, string> _originals = new(StringComparer.Ordinal);

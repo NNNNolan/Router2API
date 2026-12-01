@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Router.Contracts.Domain;
@@ -75,7 +76,7 @@ public sealed class PrivacyRequestGuard : IDisposable
         return result;
     }
 
-    /// <summary>只改写协议文本。未修改的 JsonElement 直接 WriteTo，保留超大整数及未知字段。</summary>
+    /// <summary>只改写协议文本。未扫描的字段沿用原始 UTF-8，保留图片编码和数字精度。</summary>
     internal static JsonElement Rewrite(JsonElement body, PrivacyInspection inspection)
         => Write(body, inspection.Inspect, RequestTextMode.Root);
 
@@ -142,7 +143,11 @@ public sealed class PrivacyRequestGuard : IDisposable
 
     private static void WriteValue(Utf8JsonWriter writer, JsonElement value, Func<string, string> transform, RequestTextMode mode)
     {
-        if (mode == RequestTextMode.None) { value.WriteTo(writer); return; }
+        if (mode == RequestTextMode.None)
+        {
+            writer.WriteRawValue(JsonMarshal.GetRawUtf8Value(value), skipInputValidation: true);
+            return;
+        }
         if (value.ValueKind == JsonValueKind.String)
         {
             if (mode == RequestTextMode.Descriptions) { value.WriteTo(writer); return; }
