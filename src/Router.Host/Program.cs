@@ -23,8 +23,9 @@ builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Configuration.AddEnvironmentVariables("ROUTER2API_");
 builder.Configuration.AddUserSecrets<Program>(optional: true);
+var configDirectory = Path.Combine(Directory.GetCurrentDirectory(), "Config");
 builder.Configuration.AddJsonFile(
-    Path.Combine(Directory.GetCurrentDirectory(), "Config", "Config.json"),
+    Path.Combine(configDirectory, "Config.json"),
     optional: true,
     reloadOnChange: true);
 
@@ -55,7 +56,9 @@ builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<IConfigFileService, ConfigFileService>();
 builder.Services.AddOptions<PrivacyOptions>()
     .Bind(builder.Configuration.GetSection("Privacy"));
-builder.Services.AddSingleton<PrivacyRequestGuard>();
+var placeholderKey = PrivacyPlaceholderKey.LoadOrCreate(configDirectory);
+builder.Services.AddSingleton(services => new PrivacyRequestGuard(
+    services.GetRequiredService<IOptionsMonitor<PrivacyOptions>>(), placeholderKey.Bytes));
 builder.Services.AddResponseCompression(options =>
 {
     options.EnableForHttps = true;

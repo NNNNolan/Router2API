@@ -12,11 +12,13 @@ namespace Router.Host.Privacy;
 /// <summary>以原始正文为唯一来源，改写已声明的文本位置后重新解析；插件不能从另一份正文绕过脱敏。</summary>
 public sealed class PrivacyRequestGuard : IDisposable
 {
+    private readonly byte[] _placeholderKey;
     private readonly IDisposable? _subscription;
     private PrivacyPolicy _policy;
 
-    public PrivacyRequestGuard(IOptionsMonitor<PrivacyOptions> options)
+    public PrivacyRequestGuard(IOptionsMonitor<PrivacyOptions> options, ReadOnlySpan<byte> placeholderKey)
     {
+        _placeholderKey = placeholderKey.ToArray();
         _policy = PrivacyPolicy.Build(options.CurrentValue);
         _subscription = options.OnChange(value => Volatile.Write(ref _policy, PrivacyPolicy.Build(value)));
     }
@@ -34,7 +36,7 @@ public sealed class PrivacyRequestGuard : IDisposable
         var policy = Volatile.Read(ref _policy);
         if (!policy.Options.Enabled || request.Endpoint == "/v1/audio/speech") return null;
         var forwardedPlugin = isLoopback ? PrivacyForwarding.ReadSourcePlugin(request) : null;
-        return new PrivacyInspection(policy, policy.IsWhitelisted(platform, pluginKey, forwardedPlugin));
+        return new PrivacyInspection(policy, _placeholderKey, policy.IsWhitelisted(platform, pluginKey, forwardedPlugin));
     }
 
     /// <summary>判断入口插件是否需要把来源身份带到自己的回环请求。</summary>
@@ -42,25 +44,15 @@ public sealed class PrivacyRequestGuard : IDisposable
         => Volatile.Read(ref _policy).IsWhitelisted(platform, pluginKey);
 
     /// <summary>用于管理员试用，不读取或保存输入；强制检测，即使正式功能关闭。</summary>
-    public PrivacyInspection BeginTest() => new(Volatile.Read(ref _policy));
+    public PrivacyInspection BeginTest() => new(Volatile.Read(ref _policy), _placeholderKey);
 
     /// <summary>返回新请求，保持头、测试控制和插件扩展字段的原有语义。</summary>
     public static AdapterRequest Apply(AdapterRequest request, PrivacyInspection inspection)
     {
         if (request.OriginalBody is not { ValueKind: JsonValueKind.Object } body)
             return ApplyStandard(request, inspection);
-        if (inspection.DryRun || !inspection.CanRedact)
-        {
-            Scan(body, inspection.Inspect, RequestTextMode.Root);
-            return request;
-        }
-        var replacements = new Dictionary<string, string>(StringComparer.Ordinal);
-        Scan(body, text =>
-        {
-            var rewritten = inspection.Inspect(text);
-            if (!string.Equals(text, rewritten, StringComparison.Ordinal)) replacements.TryAdd(text, rewritten);
-            return rewritten;
-        }, RequestTextMode.Root);
+        Scan(body, inspection, RequestTextMode.Root);
+        var replacements = inspection.FinishScan(body);
         if (inspection.Blocked || replacements.Count == 0) return request;
         var rewritten = Write(body, text => replacements.GetValueOrDefault(text, text), RequestTextMode.Root);
         var endpoint = request.Endpoint switch
@@ -76,22 +68,18 @@ public sealed class PrivacyRequestGuard : IDisposable
         return result;
     }
 
-    /// <summary>只改写协议文本。未扫描的字段沿用原始 UTF-8，保留图片编码和数字精度。</summary>
-    internal static JsonElement Rewrite(JsonElement body, PrivacyInspection inspection)
-        => Write(body, inspection.Inspect, RequestTextMode.Root);
-
-    private static void Scan(JsonElement source, Func<string, string> inspect, RequestTextMode mode)
+    private static void Scan(JsonElement source, PrivacyInspection inspection, RequestTextMode mode)
     {
         if (mode == RequestTextMode.None) return;
         if (source.ValueKind == JsonValueKind.String)
         {
-            if (mode != RequestTextMode.Descriptions) inspect(source.GetString()!);
+            if (mode != RequestTextMode.Descriptions) inspection.Scan(source.GetString()!);
             return;
         }
         if (source.ValueKind == JsonValueKind.Array)
         {
             var childMode = ArrayChildMode(mode);
-            foreach (var child in source.EnumerateArray()) Scan(child, inspect, childMode);
+            foreach (var child in source.EnumerateArray()) Scan(child, inspection, childMode);
             return;
         }
         if (source.ValueKind != JsonValueKind.Object) return;
@@ -101,21 +89,22 @@ public sealed class PrivacyRequestGuard : IDisposable
                 && property.Value.ValueKind == JsonValueKind.String
                 && (mode == RequestTextMode.ToolFunction || OwnerIsFunctionCall(source, mode)))
             {
-                ScanArguments(property.Value.GetString()!, inspect);
+                ScanArguments(property.Value.GetString()!, inspection);
                 continue;
             }
-            Scan(property.Value, inspect, ChildMode(source, property.Name, mode));
+            Scan(property.Value, inspection, ChildMode(source, property.Name, mode));
         }
     }
 
-    private static void ScanArguments(string text, Func<string, string> inspect)
+    private static void ScanArguments(string text, PrivacyInspection inspection)
     {
         try
         {
             using var document = JsonDocument.Parse(text);
-            Scan(document.RootElement, inspect, RequestTextMode.AllValues);
+            inspection.ReserveArgumentLiterals(document.RootElement);
+            Scan(document.RootElement, inspection, RequestTextMode.AllValues);
         }
-        catch (JsonException) { inspect(text); }
+        catch (JsonException) { inspection.Scan(text); }
     }
 
     private static bool OwnerIsFunctionCall(JsonElement owner, RequestTextMode parentMode)
@@ -244,19 +233,25 @@ public sealed class PrivacyRequestGuard : IDisposable
         JsonElement arguments;
         try { using var document = JsonDocument.Parse(text); arguments = document.RootElement.Clone(); }
         catch (JsonException) { writer.WriteStringValue(transform(text)); return; }
-        writer.WriteStringValue(Write(arguments, transform, RequestTextMode.AllValues).GetRawText());
+        var changed = false;
+        var rewritten = Write(arguments, value =>
+        {
+            var replacement = transform(value);
+            if (!string.Equals(value, replacement, StringComparison.Ordinal)) changed = true;
+            return replacement;
+        }, RequestTextMode.AllValues);
+        // 末尾消息首次触发脱敏时，历史工具参数字符串的空白与转义仍属于缓存前缀。
+        writer.WriteStringValue(changed ? rewritten.GetRawText() : text);
     }
 
     private static AdapterRequest ApplyStandard(AdapterRequest request, PrivacyInspection inspection)
     {
-        var replacements = new Dictionary<string, string>(StringComparer.Ordinal);
-        ScanStandard(request, text =>
-        {
-            var rewritten = inspection.Inspect(text);
-            if (!string.Equals(text, rewritten, StringComparison.Ordinal)) replacements.TryAdd(text, rewritten);
-            return rewritten;
-        });
-        if (inspection.DryRun || inspection.Blocked || replacements.Count == 0) return request;
+        ScanStandard(request, inspection);
+        // 无原始 JSON 的调用同样保留正文中的字面标记。请求头不属于正文。
+        JsonElement? body = inspection.HasPendingRedactions
+            ? JsonSerializer.SerializeToElement(new { request.Model, request.Messages, request.Tools, request.Extensions }) : null;
+        var replacements = inspection.FinishScan(body);
+        if (inspection.Blocked || replacements.Count == 0) return request;
         string RewriteText(string text) => replacements.GetValueOrDefault(text, text);
 
         var result = ModelMappingRequest.Create(request, request.Model);
@@ -280,25 +275,25 @@ public sealed class PrivacyRequestGuard : IDisposable
         return result;
     }
 
-    private static void ScanStandard(AdapterRequest request, Func<string, string> inspect)
+    private static void ScanStandard(AdapterRequest request, PrivacyInspection inspection)
     {
         foreach (var message in request.Messages)
         {
-            inspect(message.Content);
+            inspection.Scan(message.Content);
             if (message.ContentParts is not null)
                 foreach (var part in message.ContentParts)
-                    if (part.Kind == AdapterContentPartKind.Text && part.Text is { } text) inspect(text);
-            if (message.ReasoningContent is { } reasoning) Scan(reasoning, inspect, RequestTextMode.AllValues);
-            if (message.Reasoning is { } thinking) Scan(thinking, inspect, RequestTextMode.AllValues);
+                    if (part.Kind == AdapterContentPartKind.Text && part.Text is { } text) inspection.Scan(text);
+            if (message.ReasoningContent is { } reasoning) Scan(reasoning, inspection, RequestTextMode.AllValues);
+            if (message.Reasoning is { } thinking) Scan(thinking, inspection, RequestTextMode.AllValues);
             if (message.ToolCalls is not null)
                 foreach (var call in message.ToolCalls)
-                    Scan(JsonSerializer.SerializeToElement(call), inspect, RequestTextMode.Tool);
+                    Scan(JsonSerializer.SerializeToElement(call), inspection, RequestTextMode.Tool);
         }
         foreach (var tool in request.Tools)
-            Scan(JsonSerializer.SerializeToElement(tool), inspect, RequestTextMode.Tool);
+            Scan(JsonSerializer.SerializeToElement(tool), inspection, RequestTextMode.Tool);
         foreach (var key in new[] { "prompt", "instructions", "system", "input" })
             if (request.Extensions.TryGetValue(key, out var value))
-                Scan(JsonSerializer.SerializeToElement(value), inspect, RequestTextMode.Content);
+                Scan(JsonSerializer.SerializeToElement(value), inspection, RequestTextMode.Content);
     }
 
     public void Dispose() => _subscription?.Dispose();

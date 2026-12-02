@@ -13,6 +13,8 @@ data
 volumes
 plugins
 **/Config.json
+**/privacy-placeholder.key
+**/privacy-placeholder.key.*.tmp
 **/*.db*
 **/*.sqlite*
 **/*.log

@@ -1,4 +1,5 @@
 **/bin/
+/Router-Gate/
 **/obj/
 **/node_modules/
 **/dist/
@@ -27,6 +28,7 @@ volumes/
 *.pfx
 *.p12
 *.key
+privacy-placeholder.key.*.tmp
 *.pem
 .DS_Store
 Thumbs.db

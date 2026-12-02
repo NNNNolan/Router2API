@@ -149,6 +149,53 @@ public sealed class ObservabilityIntegrationTests
     }
 
     [TestMethod]
+    public async Task ResponsesRedactionKeepsInstructionsAndHistoryStableAfterAToolResult()
+    {
+        await using var host = await Host.Create(values =>
+        {
+            values["Privacy:Enabled"] = "true";
+            values["Privacy:DryRun"] = "false";
+            values["Privacy:CategoryActions:email"] = "redact";
+        });
+        using var client = host.App.GetTestClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", host.ApiKey);
+        const string instructions = "owner@example.com";
+        const string userText = "person@example.com";
+        var input = new List<object>
+        {
+            new { role = "user", content = new[] { new { type = "input_text", text = userText } } }
+        };
+        var request = new { model = "demo/model", instructions, input };
+
+        using var firstResponse = await client.PostAsJsonAsync("/v1/responses", request);
+        input.Add(new { type = "function_call", name = "lookup", call_id = "call_lookup", arguments = "{}" });
+        input.Add(new { type = "function_call_output", call_id = "call_lookup", output = userText });
+        using var secondResponse = await client.PostAsJsonAsync("/v1/responses", request);
+
+        foreach (var response in new[] { firstResponse, secondResponse })
+        {
+            response.EnsureSuccessStatusCode();
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            body.GetProperty("output")[0].GetProperty("content")[0].GetProperty("text").GetString().Should().Be(instructions);
+        }
+        host.Received.Should().HaveCount(2);
+        foreach (var body in host.Received)
+            body.Should().NotContain(instructions).And.NotContain(userText);
+        using var first = JsonDocument.Parse(host.Received[0]);
+        using var second = JsonDocument.Parse(host.Received[1]);
+        var firstInstructions = first.RootElement.GetProperty("instructions").GetString();
+        firstInstructions.Should().StartWith("[R2A_");
+        second.RootElement.GetProperty("instructions").GetString().Should().Be(firstInstructions);
+        var firstMessage = first.RootElement.GetProperty("input")[0];
+        var secondInput = second.RootElement.GetProperty("input");
+        secondInput.GetArrayLength().Should().Be(3);
+        secondInput[0].GetRawText().Should().Be(firstMessage.GetRawText());
+        var maskedUserText = firstMessage.GetProperty("content")[0].GetProperty("text").GetString();
+        maskedUserText.Should().StartWith("[R2A_");
+        secondInput[2].GetProperty("output").GetString().Should().Be(maskedUserText);
+    }
+
+    [TestMethod]
     public async Task MappedRequestsKeepBothPluginStagesAndIndependentRequestIds()
     {
         await using var host = await Host.Create();
@@ -290,7 +337,9 @@ public sealed class ObservabilityIntegrationTests
             builder.Services.AddSingleton<PasswordHasher>();
             builder.Services.AddSingleton<AdminAuthService>();
             builder.Services.AddSingleton<ApiKeyService>();
-            builder.Services.AddSingleton<PrivacyRequestGuard>();
+            var placeholderKey = PrivacyPlaceholderKey.LoadOrCreate(directory);
+            builder.Services.AddSingleton(services => new PrivacyRequestGuard(
+                services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<PrivacyOptions>>(), placeholderKey.Bytes));
             builder.Services.AddSingleton<IConfigFileService>(services => new ConfigFileService(builder.Configuration,
                 services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<AuthOptions>>(),
                 services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<DatabaseOptions>>(),

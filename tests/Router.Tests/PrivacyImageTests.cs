@@ -21,7 +21,7 @@ public sealed class PrivacyImageTests
     {
         var settings = PrivacyGuardTests.Settings(action);
         settings.CustomRules.Add(new("image-digits", "测试数字", "4111111111111111", Action: action));
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(settings));
+        using var inspection = PrivacyGuardTests.CreateInspection(settings);
         foreach (var text in new[]
         {
             "data:image/png;base64," + ImageData,
@@ -46,7 +46,7 @@ public sealed class PrivacyImageTests
     {
         var image = "data:image/png;base64," + ImageData;
         var text = $"4111111111111111 ![正面]({image}) person@example.com ![背面]({image}) 5555555555554444";
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings(action, dryRun)));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings(action, dryRun));
 
         var result = inspection.Inspect(text);
 
@@ -79,7 +79,7 @@ public sealed class PrivacyImageTests
     {
         using var document = JsonDocument.Parse(json.Replace("IMAGE", ImageData, StringComparison.Ordinal));
         var request = RequestParser.Parse(document.RootElement, PrivacyGuardTests.Endpoint(endpoint));
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("redact")));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -97,7 +97,7 @@ public sealed class PrivacyImageTests
                 {"type":"image_url","image_url":{"url":"{{{escapedUri}}}"}},
                 {"type":"text","text":"person@example.com"}]}]}
             """);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("redact")));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(RequestParser.Parse(document.RootElement), inspection);
 
@@ -126,7 +126,7 @@ public sealed class PrivacyImageTests
         {
             model = "demo/model", messages = new[] { new { role = "tool", tool_call_id = "call", content = toolOutput } }
         });
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("redact")));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(RequestParser.Parse(body), inspection);
 
@@ -144,7 +144,7 @@ public sealed class PrivacyImageTests
     public void InlineImageIsNotScannedAgainstTheMatchBudget()
     {
         var text = "data:image/png;base64," + string.Concat(Enumerable.Repeat(ImageData, 1025));
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("block")));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings("block"));
 
         inspection.Inspect(text).Should().Be(text);
 
@@ -156,7 +156,7 @@ public sealed class PrivacyImageTests
     public void InlineImageStillCountsTowardsTheTextBudget()
     {
         var text = "data:image/png;base64," + new string('A', 16 * 1024 * 1024);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(PrivacyGuardTests.Settings("block")));
+        using var inspection = PrivacyGuardTests.CreateInspection(PrivacyGuardTests.Settings("block"));
 
         Action inspect = () => inspection.Inspect(text);
 

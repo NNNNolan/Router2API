@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Net;
+using System.Security.Cryptography;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Options;
@@ -14,6 +15,8 @@ namespace Router.Tests;
 [TestClass]
 public sealed class PrivacyGuardTests
 {
+    private static readonly byte[] PlaceholderKey = RandomNumberGenerator.GetBytes(32);
+
     [TestMethod]
     public void DefaultIsOffAndEachRequestKeepsItsOwnPolicyAndMap()
     {
@@ -22,7 +25,7 @@ public sealed class PrivacyGuardTests
         monitor.SetupGet(value => value.CurrentValue).Returns(new PrivacyOptions());
         monitor.Setup(value => value.OnChange(It.IsAny<Action<PrivacyOptions, string?>>()))
             .Callback<Action<PrivacyOptions, string?>>(callback => changed = callback).Returns(Mock.Of<IDisposable>());
-        using var guard = new PrivacyRequestGuard(monitor.Object);
+        using var guard = new PrivacyRequestGuard(monitor.Object, PlaceholderKey);
         var request = new AdapterRequest();
         guard.Begin(request).Should().BeNull();
         changed!(Settings("redact"), null);
@@ -41,6 +44,114 @@ public sealed class PrivacyGuardTests
     }
 
     [TestMethod]
+    public void SameKeyAndOriginalStayStableAcrossRequestsAndOrderWithSeparateRestoreMaps()
+    {
+        const string original = "person@example.com";
+        var settings = Settings("redact");
+        using var first = CreateInspection(settings);
+        using var second = CreateInspection(settings);
+        var token = first.Inspect(original);
+        token.Should().MatchRegex(@"^\[R2A_[A-Za-z0-9_-]{22}\]$");
+        second.Inspect("other@example.com").Should().NotBe(token);
+        second.Inspect($"{original} {original}").Should().Be($"{token} {token}");
+        first.RestoreMap.Should().ContainSingle();
+        first.Dispose();
+        second.RestoreMap[token].Should().Be(original);
+
+        using var otherInstall = new PrivacyInspection(PrivacyPolicy.Build(settings), RandomNumberGenerator.GetBytes(32));
+        otherInstall.Inspect(original).Should().NotBe(token);
+    }
+
+    [TestMethod]
+    public void OverlapUsesTheFullOriginalAndAdjacentMatchesStaySeparate()
+    {
+        var settings = Settings("off");
+        settings.CustomRules.Add(new("one", "一", "abc", Action: "redact"));
+        settings.CustomRules.Add(new("two", "二", "cde", Action: "redact"));
+        settings.CustomRules.Add(new("three", "三", "fg", Action: "redact"));
+        using var first = CreateInspection(settings);
+        var rewritten = first.Inspect("abcdefg");
+        var expected = first.RestoreMap.Single(e => e.Value == "abcde").Key;
+        first.RestoreMap.Values.Should().BeEquivalentTo("abcde", "fg");
+        PlaceholderRestorer.Restore(rewritten, first.RestoreMap).Should().Be("abcdefg");
+
+        settings.CustomRules.Clear();
+        settings.CustomRules.Add(new("whole", "合并", "abcde", Action: "redact"));
+        using var second = CreateInspection(settings);
+        second.Inspect("abcde").Should().Be(expected);
+    }
+
+    [TestMethod]
+    [DataRow(true, true)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(false, false)]
+    public void LiteralTokenAndRealSecretRoundTripInEitherOrder(bool rawBody, bool literalFirst)
+    {
+        const string secret = "person@example.com";
+        var policy = Settings("off");
+        policy.CategoryActions["email"] = "redact";
+        using var previous = CreateInspection(policy);
+        var literal = previous.Inspect(secret);
+        string[] input = literalFirst ? [literal, secret] : [secret, literal];
+        var request = rawBody ? RequestParser.Parse(JsonSerializer.SerializeToElement(new
+        {
+            model = "demo", messages = input.Select(s => new { role = "user", content = s })
+        })) : new AdapterRequest { Model = "demo", Messages = input.Select(s => new AdapterMessage("user", s)).ToList() };
+        using var current = CreateInspection(policy);
+
+        var result = PrivacyRequestGuard.Apply(request, current);
+
+        var generated = current.RestoreMap.Single().Key;
+        result.Messages.Select(m => m.Content).Should().Equal(literalFirst ? [literal, generated] : new[] { generated, literal });
+        generated.Should().NotBe(literal);
+        current.RestoreMap[generated].Should().Be(secret);
+        result.Messages.Select(m => PlaceholderRestorer.Restore(m.Content, current.RestoreMap)).Should().Equal(input);
+        using var singleText = CreateInspection(policy);
+        singleText.Inspect(string.Join(" ", input)).Should().Be(string.Join(" ", result.Messages.Select(m => m.Content)));
+    }
+
+    [TestMethod]
+    [DataRow("metadata", "[", @"\u005b")]
+    [DataRow("argument-value", "[", @"\u005b")]
+    [DataRow("argument-name", "[", @"\u005B")]
+    [DataRow("argument-name", "R", @"\u0052")]
+    [DataRow("argument-opaque", "[", @"\u005b")]
+    [DataRow("argument-opaque", "A_", @"\u0041_")]
+    public void EscapedLiteralInToolArgumentsOrOpaqueMetadataIsNotRestoredAsTheSecret(string location, string character, string escape)
+    {
+        const string secret = "person@example.com";
+        var policy = Settings("off");
+        policy.CategoryActions["email"] = "redact";
+        using var previous = CreateInspection(policy);
+        var literal = previous.Inspect(secret);
+        var escaped = literal.Replace(character, escape, StringComparison.Ordinal);
+        var innerJson = location switch
+        {
+            "argument-name" => $$$"""{"{{{escaped}}}":"quoted"}""",
+            "argument-opaque" => $$$"""{"type":"input_file","file_data":"opaque@example.com {{{escaped}}}"}""",
+            _ => $$$"""{"example":"{{{escaped}}}"}"""
+        };
+        var arguments = JsonSerializer.Serialize(innerJson);
+        var json = location != "metadata" ? $$$"""
+            {"model":"demo","instructions":"{{{secret}}}","input":[
+                {"type":"function_call","call_id":"call","name":"echo","arguments":{{{arguments}}}}]}
+            """ : $$$"""
+            {"model":"demo","instructions":"{{{secret}}}","metadata":{"example":"{{{escaped}}}"}}
+            """;
+        using var document = JsonDocument.Parse(json);
+        using var current = CreateInspection(policy);
+        var result = PrivacyRequestGuard.Apply(RequestParser.Parse(document.RootElement, TestEndpoint.Responses), current);
+        var replacement = result.OriginalBody!.Value.GetProperty("instructions").GetString();
+        replacement.Should().NotBe(literal);
+        current.RestoreMap[replacement!].Should().Be(secret);
+        PlaceholderRestorer.Restore(literal, current.RestoreMap).Should().Be(literal);
+        current.Report().Hits.Should().ContainSingle().Which.Count.Should().Be(1);
+        if (location != "metadata")
+            result.OriginalBody.Value.GetProperty("input")[0].GetProperty("arguments").GetString().Should().Be(innerJson);
+    }
+
+    [TestMethod]
     [DataRow("/v1/chat/completions", """{"model":"demo/model","messages":[{"role":"user","content":"person@example.com"}]}""")]
     [DataRow("/v1/completions", """{"model":"demo/model","prompt":["person@example.com"]}""")]
     [DataRow("/v1/responses", """{"model":"demo/model","instructions":"person@example.com","input":[{"type":"function_call","name":"person@example.com","arguments":"{\"email\":\"person@example.com\"}"}]}""")]
@@ -49,7 +160,7 @@ public sealed class PrivacyGuardTests
     {
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement, Endpoint(endpoint));
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
         var rewritten = PrivacyRequestGuard.Apply(request, inspection);
         rewritten.OriginalBody!.Value.GetRawText().Should().Contain("[R2A_");
         rewritten.Model.Should().Be(request.Model);
@@ -73,7 +184,7 @@ public sealed class PrivacyGuardTests
             """;
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
         var rewritten = PrivacyRequestGuard.Apply(request, inspection);
         var body = rewritten.OriginalBody!.Value;
         body.GetProperty("model").GetString().Should().Be("person@example.com");
@@ -91,12 +202,34 @@ public sealed class PrivacyGuardTests
     }
 
     [TestMethod]
+    public void AFirstRedactionInTheNewTurnKeepsEarlierToolArgumentsVerbatim()
+    {
+        const string arguments = """{ "file" : "a\/b", "note" : "\u4F60" }""";
+        var body = JsonSerializer.SerializeToElement(new
+        {
+            model = "demo/model",
+            input = new object[]
+            {
+                new { type = "function_call", name = "read", call_id = "call_1", arguments },
+                new { type = "function_call_output", call_id = "call_1", output = "person@example.com" }
+            }
+        });
+        using var inspection = CreateInspection(Settings("redact"));
+
+        var result = PrivacyRequestGuard.Apply(RequestParser.Parse(body, TestEndpoint.Responses), inspection);
+
+        var items = result.OriginalBody!.Value.GetProperty("input");
+        items[0].GetProperty("arguments").GetString().Should().Be(arguments);
+        items[1].GetProperty("output").GetString().Should().Be(inspection.RestoreMap.Keys.Single());
+    }
+
+    [TestMethod]
     public void DryRunPreservesBodyAndCustomActionTakesPrecedence()
     {
         var settings = Settings("block", true);
         settings.CategoryActions["email"] = "warn";
         settings.CustomRules.Add(new("custom-rule", "测试", "CONFIDENTIAL", Action: "redact"));
-        using var dry = new PrivacyInspection(PrivacyPolicy.Build(settings));
+        using var dry = CreateInspection(settings);
         dry.Inspect("person@example.com CONFIDENTIAL").Should().Be("person@example.com CONFIDENTIAL");
         dry.Report().Blocked.Should().BeFalse();
         dry.RestoreMap.Should().BeEmpty();
@@ -116,7 +249,7 @@ public sealed class PrivacyGuardTests
         const string json = """{"model":"demo/model","messages":[{"role":"user","content":"person@example.com"}]}""";
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact", dryRun: true)));
+        using var inspection = CreateInspection(Settings("redact", dryRun: true));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -132,7 +265,7 @@ public sealed class PrivacyGuardTests
         const string json = """{"model":"demo/model","messages":[{"role":"user","content":"ordinary text"}]}""";
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -147,7 +280,7 @@ public sealed class PrivacyGuardTests
         const string json = """{"model":"demo/model","messages":[{"role":"user","content":"person@example.com person@example.com"}]}""";
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -160,7 +293,7 @@ public sealed class PrivacyGuardTests
     public void StandardRequestDryRunScansWithoutCreatingARewrittenRequest()
     {
         var request = new AdapterRequest { Messages = [new AdapterMessage("user", "person@example.com")] };
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact", dryRun: true)));
+        using var inspection = CreateInspection(Settings("redact", dryRun: true));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -182,7 +315,7 @@ public sealed class PrivacyGuardTests
     [DataRow("credential", "password=unit-secret")]
     public void BuiltinCategoriesDetect(string category, string sample)
     {
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("warn")));
+        using var inspection = CreateInspection(Settings("warn"));
         inspection.Inspect(sample);
         inspection.Report().Hits.Should().Contain(hit => hit.Category == category);
     }
@@ -193,7 +326,7 @@ public sealed class PrivacyGuardTests
     [DataRow("redact")]
     public void MillisecondTimestampsDoNotTriggerCardActions(string action)
     {
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings(action)));
+        using var inspection = CreateInspection(Settings(action));
         foreach (var text in new[]
         {
             "1793989416606",
@@ -226,7 +359,7 @@ public sealed class PrivacyGuardTests
     [DataRow("8100000000000000000")]
     public void SupportedCardNumbersStillRedact(string sample)
     {
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
 
         var placeholder = inspection.Inspect(sample);
 
@@ -242,7 +375,7 @@ public sealed class PrivacyGuardTests
     [DataRow("5100000000003")]
     public void InvalidCardNumbersAreNotRedacted(string sample)
     {
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
 
         inspection.Inspect(sample).Should().Be(sample);
 
@@ -258,7 +391,7 @@ public sealed class PrivacyGuardTests
             """;
         using var document = JsonDocument.Parse(json);
         var request = RequestParser.Parse(document.RootElement);
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
 
         var result = PrivacyRequestGuard.Apply(request, inspection);
 
@@ -272,7 +405,7 @@ public sealed class PrivacyGuardTests
     [TestMethod]
     public void MatchBudgetFailsClosedWithoutPersistingOriginals()
     {
-        using var inspection = new PrivacyInspection(PrivacyPolicy.Build(Settings("redact")));
+        using var inspection = CreateInspection(Settings("redact"));
         Action scan = () => inspection.Inspect(string.Join(" ", Enumerable.Repeat("person@example.com", 1025)));
         scan.Should().Throw<PrivacyInspectionException>();
         inspection.Report().Error.Should().NotBeNull();
@@ -362,13 +495,15 @@ public sealed class PrivacyGuardTests
 
     internal static PrivacyOptions Settings(string action, bool dryRun = false) => new() { Enabled = true, DryRun = dryRun, DefaultAction = action };
 
+    internal static PrivacyInspection CreateInspection(PrivacyOptions settings) => new(PrivacyPolicy.Build(settings), PlaceholderKey);
+
     private static PrivacyRequestGuard Guard(PrivacyOptions settings)
     {
         var monitor = new Mock<IOptionsMonitor<PrivacyOptions>>();
         monitor.SetupGet(value => value.CurrentValue).Returns(settings);
         monitor.Setup(value => value.OnChange(It.IsAny<Action<PrivacyOptions, string?>>()))
             .Returns(Mock.Of<IDisposable>());
-        return new PrivacyRequestGuard(monitor.Object);
+        return new PrivacyRequestGuard(monitor.Object, PlaceholderKey);
     }
 
     internal static TestEndpoint Endpoint(string value) => value switch
