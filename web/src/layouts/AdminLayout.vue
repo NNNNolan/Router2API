@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useMessage, NAvatar, NButton, NDrawer, NDrawerContent, NIcon, NLayout, NLayoutContent, NLayoutHeader } from 'naive-ui'
 import {
   AnalyticsOutline,
+  ShareSocialOutline,
   BeakerOutline,
   BugOutline,
   CubeOutline,
@@ -15,10 +16,12 @@ import {
   MenuOutline,
   PeopleOutline,
   SettingsOutline,
+  WalletOutline,
 } from '@vicons/ionicons5'
 import { useAuth } from '@/stores/auth'
 import { useQuery } from '@tanstack/vue-query'
 import { api } from '@/services/api'
+import { isMagpieSubscriptionPlugin } from '@/services/magpiePlugins'
 import AdminNavigation, { type NavSection } from '@/components/AdminNavigation.vue'
 import BrandWordmark from '@/components/BrandWordmark.vue'
 import AppearanceModeToggle from '@/components/AppearanceModeToggle.vue'
@@ -52,9 +55,11 @@ const navSections = computed<NavSection[]>(() => [
   { label: '插件', items: [
     { to: '/plugins', label: '插件管理', icon: ExtensionPuzzleOutline,
       children: (pluginQuery.data.value ?? [])
-        .filter(plugin => plugin.state === 'Active' && plugin.hasMainPage)
+        .filter(plugin => plugin.state === 'Active' && plugin.hasMainPage && !isMagpieSubscriptionPlugin(plugin))
         .map(plugin => ({ to: `/plugins/${plugin.pluginKey}`, label: plugin.mainPageTitle || plugin.name, icon: ExtensionPuzzleOutline })),
     },
+    { to: '/magpie-subscriptions', label: 'Magpie 订阅', icon: WalletOutline },
+    { to: '/settings/dashboards', label: '看板转发', icon: ShareSocialOutline },
   ] },
   { label: '日志', items: [
     { to: '/traces', label: '链路追踪', icon: GitNetworkOutline },

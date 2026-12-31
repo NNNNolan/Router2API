@@ -15,7 +15,7 @@ export interface Metrics {
 }
 
 export interface PlatformMetric { platform: string; requests: number; errors: number; averageLatencyMs: number }
-export interface Platform { name: string; pluginKey: string; displayName: string; probeEndpoint: string | null; enabled: boolean; credentialKinds?: string[] }
+export interface Platform { name: string; pluginKey: string; displayName: string; probeEndpoint: string | null; enabled: boolean; magpie?: boolean; credentialKinds?: string[] }
 // retryCount 沿用服务端字段名，表示含首次请求的总尝试次数；null 继承插件。
 export interface ModelMappingTarget { pluginKey: string; platform: string; model: string; enabled: boolean; retryCount: number | null; failureThreshold: number; cooldownSeconds: number; hideFromModelList: boolean }
 export interface ModelMapping { id: string; name: string; enabled: boolean; targets: ModelMappingTarget[] }
@@ -106,9 +106,96 @@ export interface PluginDescriptor {
   mainPageVersion: string | null
   tasks: PluginTask[]
   routes: string[]
+  hasDashboard: boolean
+  hasRealPage: boolean
+  requiresBackend: boolean
+  pageOnly: boolean
+  hasProviders: boolean
 }
 
 export interface PluginRepository { owner: string; repo: string }
+export interface MagpieSource { id: string; name: string; registry?: string; index?: string }
+export interface MagpieSources { sources: MagpieSource[]; installations: Record<string, { source: string; name: string; spec: string }> }
+export interface MagpieSelection { source: string; spec: string; version?: string; revision?: string; replace?: boolean }
+export interface MagpieListing {
+  id: string
+  package: string
+  name: string
+  description: string
+  providers: string[]
+  kind: 'provider' | 'middleware' | 'privacy' | 'agent' | 'tools' | 'page'
+  repository?: string | null
+  stars?: number
+  revision: string
+  version: string
+  unsupported: string | null
+  readsUsage: boolean
+  pageOnly?: boolean
+}
+export interface MagpiePage {
+  html: string
+  files: Record<string, string>
+  permissions: string[]
+  options: Record<string, unknown>
+  pageOnly?: boolean
+  hasDashboard?: boolean
+  hasRealPage?: boolean
+  requiresBackend?: boolean
+  externalTitle?: string | null
+  defaultPort?: number | null
+}
+export interface MagpieSubscription { kind: 'magpie-subscription'; name: string; version: string }
+export interface MagpieDashboard { kind: 'magpie-dashboard'; revision: string }
+export interface DashboardProxy { url: string; title: string; revision: string }
+export interface DashboardMapping {
+  pluginKey: string
+  name: string | null
+  address: string | null
+  invalid: boolean
+  revision: string
+  defaultPort?: number | null
+  monitoring: boolean
+  observation: { health: DashboardStatus; checkedAt: string; durationMs: number } | null
+}
+export type DashboardEdit = { address: string } | { monitoring: boolean }
+export type DashboardStatus = { state: 'listening' | 'unbound'; port: number } | { state: 'httpError'; status: number }
+  | { state: 'online' | 'notHtml' | 'timeout' | 'unreachable' | 'unavailable' }
+export interface MagpieMethod { type: 'api' | 'oauth'; label: string; labels?: { zh?: string }; keyAsked?: boolean; keyless?: boolean; placeholder?: string }
+export interface MagpieOption {
+  key: string
+  label: string
+  labels?: { zh?: string }
+  description?: string
+  descriptions?: { zh?: string }
+  confirm?: string
+  confirms?: { zh?: string }
+  value: boolean
+}
+export interface MagpieProvider { id: string; name: string; methods: MagpieMethod[]; options: MagpieOption[] }
+export interface MagpiePrompt { key: string; message: string; messages?: { zh?: string }; placeholder?: string; options?: { label: string; value: string }[] }
+export interface MagpieAuthorization { session: string; generation: string; method: string; url: string; instructions: string }
+export interface MagpieUsageWindow {
+  name: string
+  used: number | null
+  resetsAt: string
+  resetSecs: number
+  display: string
+  amount: number
+  limit: number
+  unit: string
+  balance: number | null
+  runsOutAt: string
+  runsOut: number
+  aside: boolean
+}
+export interface MagpieUsage {
+  plan: string
+  balance: string
+  error: string
+  signIn: string
+  resets: { count: number; until: string } | null
+  windows: MagpieUsageWindow[]
+}
 export interface PluginReloadResult { pluginKey: string; outcome: 'loaded' | 'failed' | 'disabled' | 'removed'; activeVersion: string | null; reason: string | null }
 export interface PluginReleaseSummary { tag: string; publishedAt: string | null }
 export interface PluginReleaseEntry { id: string; name: string; description: string; runtime: string; version: string; asset: string; sha256: string; contentSha256?: string | null; sizeBytes: number }
@@ -116,12 +203,13 @@ export interface PluginReleaseIndex { schemaVersion: number; tag: string; plugin
 export interface PluginInstallation { pluginId: string; owner: string; repo: string; tag: string; sha256: string; contentSha256?: string | null; description: string }
 export interface PluginAvailableUpdate { installed: PluginInstallation; available: PluginReleaseEntry; tag: string }
 
-export interface ModelDescriptor { id: string; displayName: string; platform?: string; contextWindow?: number; inputLimit?: number; outputLimit?: number; supportsStreaming?: boolean; supportsEmbeddings?: boolean; supportsReasoning?: boolean; reasoningLevels?: string[]; reasoningTokenLimit?: number | null }
+export interface ModelDescriptor { id: string; displayName: string; platform?: string; preferredEndpoint?: string; isFree?: boolean; contextWindow?: number; inputLimit?: number; outputLimit?: number; supportsStreaming?: boolean; supportsEmbeddings?: boolean; supportsReasoning?: boolean; reasoningLevels?: string[]; reasoningTokenLimit?: number | null }
 export interface ModelPlazaModel {
   id: string
   platform: string
   platformName: string
   displayName: string
+  isFree: boolean
   contextWindow: number
   inputLimit: number
   outputLimit: number
@@ -138,6 +226,7 @@ export interface RequestLog { cancelled?: boolean; id: string; traceId: string; 
 export interface TaskLog { id: string; pluginKey: string; platform: string | null; taskName: string; accountId: string | null; status: string; message: string | null; error: string | null; detailsJson: string | null; durationMs: number; startedAt: string; finishedAt: string | null }
 export interface PluginLog { id: string; pluginKey: string; platform: string | null; level: string; eventType: string; message: string; traceId: string | null; taskName: string | null; accountId: string | null; model: string | null; statusCode: number | null; durationMs: number | null; detailsJson: string | null; createdAt: string }
 export interface ConfigSnapshot {
+  magpie?: { bunPath: string; resolvedPath: string | null; downloadVersion: string | null; error: string | null }
   appearance: AppearanceSettings
   configPath: string
   fileExists: boolean
@@ -208,7 +297,7 @@ function normalizeSubscription(value: unknown): ProxySubscription {
 function normalizePlugin(value: unknown): PluginDescriptor {
   const raw = asObject(value)
   const tasks = asArray(pick(raw, 'tasks')).map(item => { const task = asObject(item); return { name: asString(pick(task, 'name')) ?? '', cron: asString(pick(task, 'cron')) ?? '', description: asString(pick(task, 'description')) } })
-  return { pluginKey: asString(pick(raw, 'pluginKey', 'name')) ?? '', name: asString(pick(raw, 'name', 'pluginKey')) ?? '', version: asString(pick(raw, 'version')) ?? '', description: asString(pick(raw, 'description')), runtime: asString(pick(raw, 'runtime')) ?? 'dotnet', state: asString(pick(raw, 'state')) ?? '', directoryPath: asString(pick(raw, 'directoryPath')) ?? '', loadedAt: asString(pick(raw, 'loadedAt')) ?? '', inFlight: asNumber(pick(raw, 'inFlight')) ?? 0, hasMainPage: asBoolean(pick(raw, 'hasMainPage')) ?? false, mainPageTitle: asString(pick(raw, 'mainPageTitle')), mainPageVersion: asString(pick(raw, 'mainPageVersion')), tasks, routes: asArray(pick(raw, 'routes')).map(asString).filter((route): route is string => route !== null) }
+  return { pluginKey: asString(pick(raw, 'pluginKey', 'name')) ?? '', name: asString(pick(raw, 'name', 'pluginKey')) ?? '', version: asString(pick(raw, 'version')) ?? '', description: asString(pick(raw, 'description')), runtime: asString(pick(raw, 'runtime')) ?? 'dotnet', state: asString(pick(raw, 'state')) ?? '', directoryPath: asString(pick(raw, 'directoryPath')) ?? '', loadedAt: asString(pick(raw, 'loadedAt')) ?? '', inFlight: asNumber(pick(raw, 'inFlight')) ?? 0, hasMainPage: asBoolean(pick(raw, 'hasMainPage')) ?? false, mainPageTitle: asString(pick(raw, 'mainPageTitle')), mainPageVersion: asString(pick(raw, 'mainPageVersion')), tasks, routes: asArray(pick(raw, 'routes')).map(asString).filter((route): route is string => route !== null), hasDashboard: asBoolean(pick(raw, 'hasDashboard')) ?? false, hasRealPage: asBoolean(pick(raw, 'hasRealPage')) ?? false, requiresBackend: asBoolean(pick(raw, 'requiresBackend')) ?? false, pageOnly: asBoolean(pick(raw, 'pageOnly')) ?? false, hasProviders: asBoolean(pick(raw, 'hasProviders')) ?? false }
 }
 
 function normalizeModelPlaza(value: unknown): ModelPlazaResponse {
@@ -220,6 +309,7 @@ function normalizeModelPlaza(value: unknown): ModelPlazaResponse {
       platform: asString(pick(model, 'platform')) ?? '',
       platformName: asString(pick(model, 'platformName', 'platform_name', 'platform')) ?? '',
       displayName: asString(pick(model, 'displayName', 'name', 'id')) ?? '',
+      isFree: asBoolean(pick(model, 'isFree', 'is_free', 'free')) ?? false,
       contextWindow: asNumber(pick(model, 'contextWindow', 'context_window')) ?? 0,
       inputLimit: asNumber(pick(model, 'inputLimit', 'input_limit')) ?? 0,
       outputLimit: asNumber(pick(model, 'outputLimit', 'output_limit')) ?? 0,
@@ -236,6 +326,36 @@ function normalizeModelPlaza(value: unknown): ModelPlazaResponse {
       || (modelCount === null && typeof error === 'string' && error.length > 0))
   })) throw new Error('宿主未返回有效的逐平台模型查询结果')
   return { updatedAt: asString(pick(raw, 'updatedAt', 'updated_at')) ?? '', source: asString(pick(raw, 'source')) ?? 'plugins', models, platformResults }
+}
+
+function normalizeMagpieUsage(value: unknown): MagpieUsage {
+  const raw = asObject(value)
+  const windows = asArray(raw.windows).map(item => {
+    const window = asObject(item)
+    return {
+      name: asString(window.name) ?? '',
+      used: asNumber(pick(window, 'used')) ?? null,
+      resetsAt: asString(window.resetsAt) ?? '',
+      resetSecs: asNumber(window.resetSecs) ?? 0,
+      display: asString(window.display) ?? '',
+      amount: asNumber(window.amount) ?? 0,
+      limit: asNumber(window.limit) ?? 0,
+      unit: asString(window.unit) ?? '',
+      balance: asNumber(pick(window, 'balance')) ?? null,
+      runsOutAt: asString(window.runsOutAt) ?? '',
+      runsOut: asNumber(window.runsOut) ?? 0,
+      aside: asBoolean(window.aside) ?? false,
+    }
+  }).filter(window => window.name.length > 0)
+  const rawResets = raw.resets && typeof raw.resets === 'object' && !Array.isArray(raw.resets) ? asObject(raw.resets) : null
+  return {
+    plan: asString(raw.plan) ?? '',
+    balance: asString(raw.balance) ?? '',
+    error: asString(raw.error) ?? '',
+    signIn: asString(raw.signIn) ?? '',
+    resets: rawResets ? { count: asNumber(rawResets.count) ?? 0, until: asString(rawResets.until) ?? '' } : null,
+    windows,
+  }
 }
 
 function queryString(values: Record<string, unknown>): string {
@@ -281,10 +401,11 @@ export const api = {
   analytics: (params: { fromUtc?: Date; toUtc?: Date; platform?: string; model?: string; bucket?: string } = {}) => request<AnalyticsReport>(`/api/admin/analytics${queryString(params)}`),
   logs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; platform?: string; model?: string; keyword?: string; outcome?: RequestLogOutcome | null } = {}) => page(await request<unknown>(`/api/admin/logs${queryString(params)}`), value => asObject(value) as unknown as RequestLog),
   taskLogs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; pluginKey?: string; platform?: string; taskName?: string; status?: string; keyword?: string } = {}) => page(await request<unknown>(`/api/admin/task-logs${queryString(params)}`), value => asObject(value) as unknown as TaskLog),
-  platforms: async (): Promise<Platform[]> => (asArray(await request<unknown>('/api/admin/platforms')).map(asObject) as JsonObject[]).map(item => ({ name: asString(pick(item, 'name')) ?? '', pluginKey: asString(pick(item, 'pluginKey')) ?? '', displayName: asString(pick(item, 'displayName')) ?? '', probeEndpoint: asString(pick(item, 'probeEndpoint')), enabled: asBoolean(pick(item, 'enabled')) ?? true, credentialKinds: asArray(pick(item, 'credentialKinds')).filter((kind): kind is string => typeof kind === 'string') })),
-  pluginLogs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; platform?: string; taskName?: string; level?: string; eventType?: string; keyword?: string } = {}) => page(await request<unknown>('/api/admin/plugin-logs' + queryString(params)), value => asObject(value) as unknown as PluginLog),
+  platforms: async (): Promise<Platform[]> => (asArray(await request<unknown>('/api/admin/platforms')).map(asObject) as JsonObject[]).map(item => ({ name: asString(pick(item, 'name')) ?? '', pluginKey: asString(pick(item, 'pluginKey')) ?? '', displayName: asString(pick(item, 'displayName')) ?? '', probeEndpoint: asString(pick(item, 'probeEndpoint')), enabled: asBoolean(pick(item, 'enabled')) ?? true, magpie: asBoolean(pick(item, 'magpie')) ?? false, credentialKinds: asArray(pick(item, 'credentialKinds')).filter((kind): kind is string => typeof kind === 'string') })),
+  pluginLogs: async (params: PageParams & { fromUtc?: Date; toUtc?: Date; pluginKey?: string; platform?: string; taskName?: string; level?: string; eventType?: string; keyword?: string } = {}) => page(await request<unknown>('/api/admin/plugin-logs' + queryString(params)), value => asObject(value) as unknown as PluginLog),
   accounts: async (params: PageParams & { pluginKey?: string; platform?: string; state?: string; keyword?: string } = {}) => page(await request<unknown>(`/api/admin/accounts${queryString(params)}`), normalizeAccount),
   saveAccount: (platform: string, payload: Record<string, unknown>) => request<Account>(`/api/admin/platforms/${encodeURIComponent(platform)}/accounts`, { method: 'POST', body: payload }),
+  checkAccount: (id: string) => request<{ valid: boolean }>(`/api/admin/test/credentials/${encodeURIComponent(id)}`, { method: 'POST' }),
   deleteAccount: (id: string, pluginKey?: string) => request<void>(`/api/admin/accounts/${encodeURIComponent(id)}${queryString({ pluginKey })}`, { method: 'DELETE' }),
   proxies: async (params: PageParams & { subscriptionIds?: string[]; state?: string } = {}) => page(await request<unknown>(`/api/admin/proxies${queryString({ ...params, subscriptionIds: params.subscriptionIds?.join(',') })}`), normalizeProxy),
   subscriptions: async () => (asArray(await request<unknown>('/api/admin/proxy-subscriptions')).map(normalizeSubscription)),
@@ -295,8 +416,22 @@ export const api = {
   deleteSubscription: (id: string) => request<void>(`/api/admin/proxy-subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   refreshSubscription: (id: string) => request<{ queued: boolean }>(`/api/admin/proxy-subscriptions/${encodeURIComponent(id)}/refresh`, { method: 'POST' }),
   plugins: async () => (asArray(await request<unknown>('/api/admin/plugins')).map(normalizePlugin)),
+  pluginOrder: () => request<{ keys: string[] }>('/api/admin/plugins/order'),
+  savePluginOrder: (keys: string[]) => request<{ keys: string[] }>('/api/admin/plugins/order', { method: 'PUT', body: { keys } }),
   pluginManifest: (pluginKey: string) => request<PluginDescriptor>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/manifest`),
-  pluginPage: (pluginKey: string) => request<string>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/page`),
+  pluginPage: (pluginKey: string, direct = false) => request<string | MagpiePage | MagpieSubscription | MagpieDashboard | undefined>(
+    '/api/admin/plugins/' + encodeURIComponent(pluginKey) + '/page' + (direct ? '?direct=true' : '')),
+  pluginOptions: (pluginKey: string) => request<Record<string, unknown>>(
+    '/api/admin/plugins/' + encodeURIComponent(pluginKey) + '/options'),
+  savePluginOptions: (pluginKey: string, options: Record<string, unknown>) => request<Record<string, unknown>>(
+    '/api/admin/plugins/' + encodeURIComponent(pluginKey) + '/options', { method: 'PUT', body: options }),
+  dashboardMappings: () => request<DashboardMapping[]>('/api/admin/magpie/dashboards'),
+  dashboardProxy: (pluginKey: string) => request<DashboardProxy>(
+    '/api/admin/magpie/dashboards/' + encodeURIComponent(pluginKey) + '/proxy', { method: 'POST' }),
+  dashboardStatus: (key: string, revision: string, signal: AbortSignal) => request<DashboardStatus>(
+    '/api/admin/magpie/dashboards/' + encodeURIComponent(key) + '/status?revision=' + encodeURIComponent(revision), { signal }),
+  saveDashboardMapping: (pluginKey: string, edit: DashboardEdit, revision: string) => request<DashboardMapping[]>(
+    '/api/admin/magpie/dashboards/' + encodeURIComponent(pluginKey), { method: 'PUT', body: { ...edit, revision } }),
   runPluginTask: (pluginKey: string, taskName: string) => request<void>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/tasks/${encodeURIComponent(taskName)}/run`, { method: 'POST' }),
   reloadPlugins: (pluginKey?: string) => request<PluginReloadResult[]>(`/api/admin/plugins${pluginKey ? '/' + encodeURIComponent(pluginKey) : ''}/reload?details=true`, { method: 'POST' }),
   uploadPlugin: async (file: File) => {
@@ -307,6 +442,20 @@ export const api = {
   setPluginEnabled: (pluginKey: string, enabled: boolean) => request<PluginDescriptor>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}/state`, { method: 'POST', body: { enabled } }),
   deletePlugin: (pluginKey: string) => request<void>(`/api/admin/plugins/${encodeURIComponent(pluginKey)}`, { method: 'DELETE' }),
   pluginRepositories: () => request<PluginRepository[]>('/api/admin/plugin-repositories'),
+  magpieSources: () => request<MagpieSources>('/api/admin/magpie/sources'),
+  addMagpieSource: (body: Omit<MagpieSource, 'id'>) => request<MagpieSource>('/api/admin/magpie/sources', { method: 'POST', body }),
+  removeMagpieSource: (id: string) => request<boolean>('/api/admin/magpie/sources/' + encodeURIComponent(id), { method: 'DELETE' }),
+  magpieMarket: (source: string) => request<MagpieListing[]>('/api/admin/magpie/market?source=' + encodeURIComponent(source)),
+  magpieStats: () => request<Record<string, { users: number; likes: number }>>('/api/admin/magpie/stats'),
+  resolveMagpie: (body: MagpieSelection) => request<MagpieListing>('/api/admin/magpie/resolve', { method: 'POST', body }),
+  installMagpie: (body: MagpieSelection) => request<PluginDescriptor>('/api/admin/magpie/install', { method: 'POST', body }),
+  setMagpieOption: (id: string, provider: string, key: string, value: boolean) =>
+    request<boolean>('/api/admin/magpie/' + encodeURIComponent(id) + '/option', { method: 'PUT', body: { provider, key, value } }),
+  magpieLogin: <T>(id: string, body: Record<string, unknown>, signal: AbortSignal) =>
+    request<T>(`/api/admin/magpie/${encodeURIComponent(id)}/login`, { method: 'POST', body, signal }),
+  magpieUsage: async (id: string, provider: string, accountId: string, signal?: AbortSignal) =>
+    normalizeMagpieUsage(await request<unknown>(
+      `/api/admin/magpie/${encodeURIComponent(id)}/usage${queryString({ provider, accountId })}`, { signal })),
   addPluginRepository: (owner: string, repo: string) => request<PluginRepository>('/api/admin/plugin-repositories', { method: 'POST', body: { owner, repo } }),
   pluginReleases: (owner: string, repo: string) => request<PluginReleaseSummary[]>(`/api/admin/plugin-repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`),
   pluginReleaseIndex: (owner: string, repo: string, tag: string) => request<PluginReleaseIndex>(`/api/admin/plugin-repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${encodeURIComponent(tag)}`),

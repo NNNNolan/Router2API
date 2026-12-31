@@ -1,4 +1,6 @@
 using System.IO.Compression;
+using System.Formats.Tar;
+using System.Security.Cryptography;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
@@ -18,10 +20,13 @@ using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Plugins.UploadFixture;
 using Router.Contracts.Host;
+using Router.Contracts.Domain;
 using Router.Contracts.Plugins;
 using Router.Host.Api;
 using Router.Host.Plugins;
+using Router.Host.Plugins.Magpie;
 using Router.Host.Security;
+using Router.Host.Services;
 using Router.Host.Configuration;
 using Router.Infrastructure.Services;
 
@@ -30,6 +35,1343 @@ namespace Router.Tests;
 [TestClass]
 public sealed class PluginUploadTests
 {
+    [TestMethod]
+    [DataRow("page-status", false)]
+    [DataRow("magpie-workbuddy-tasks", true)]
+    public async Task MagpieDashboardOnlyForwardsReadsForLoggedInAdminsAndEnabledPages(string name, bool knownPort)
+    {
+        await using var fixture = new Fixture();
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name, version = "1.0.0",
+                magpie = new { page = new { file = "page/index.html" }, options = new { dashboardUrl = "" } }
+            }),
+            ["page/index.html"] = "<h1>Status</h1>"u8.ToArray()
+        });
+        var id = (await fixture.Service.UploadAsync(archive, CancellationToken.None)).PluginKey;
+        var upstream = WebApplication.CreateBuilder();
+        upstream.Logging.ClearProviders();
+        upstream.WebHost.UseTestServer();
+        await using var panel = upstream.Build();
+        var reads = new List<string>();
+        panel.Run(async context =>
+        {
+            context.Request.Headers.Cookie.ToString().Should().BeEmpty();
+            context.Request.Headers.Authorization.ToString().Should().BeEmpty();
+            context.Request.Host.Value.Should().Be("panel:8081");
+            reads.Add(context.Request.Path + context.Request.QueryString);
+            context.Response.Headers.SetCookie = "untrusted=1";
+            context.Response.ContentType = "text/html";
+            if (context.Request.Path == "/ui/redirect") context.Response.Redirect("https://example.invalid");
+            else await context.Response.WriteAsync("<h1>OK</h1>");
+        });
+        await panel.StartAsync();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseTestServer();
+        var setting = "Plugins:Magpie:Dashboards:" + id;
+        var monitorSetting = DashboardSettings.MonitoringSection + ":" + id;
+        builder.Configuration[setting] = "http://panel:8081/ui/";
+        var config = new Mock<IConfigFileService>();
+        config.Setup(service => service.SaveAsync(It.IsAny<ConfigUpdateRequest>(), It.IsAny<CancellationToken>()))
+            .Callback<ConfigUpdateRequest, CancellationToken>((request, _) =>
+            {
+                var change = request.Dashboard!;
+                if (change.Address is not null) builder.Configuration[setting] = change.Address;
+                if (change.Monitoring.HasValue || change.Address == "")
+                    builder.Configuration[monitorSetting] = (change.Monitoring ?? false).ToString();
+            })
+            .ReturnsAsync((ConfigSnapshot)null!);
+        var events = new List<PluginLog>();
+        var firstEvent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logs = new Mock<IPluginLogSink>();
+        logs.Setup(sink => sink.WriteAsync(It.IsAny<PluginLog>(), It.IsAny<CancellationToken>()))
+            .Callback<PluginLog, CancellationToken>((item, _) =>
+            {
+                events.Add(item);
+                firstEvent.TrySetResult();
+            }).Returns(Task.CompletedTask);
+        builder.Services.AddSingleton(logs.Object);
+        builder.Services.AddSingleton<DashboardMonitor>();
+        builder.Services.AddSingleton(config.Object);
+        builder.Services.AddSingleton<IPluginCatalog>(fixture.Catalog);
+        builder.Services.AddHttpClient("MagpieDashboard").ConfigurePrimaryHttpMessageHandler(() => panel.GetTestServer().CreateHandler());
+        var password = Guid.NewGuid().ToString("N");
+        builder.Services.Configure<AuthOptions>(options => options.Admin.Users = [
+            new() { Username = "owner", Password = password },
+            new() { Username = "reader", Password = password, Roles = ["viewer"] }
+        ]);
+        builder.Services.AddSingleton<PasswordHasher>();
+        builder.Services.AddSingleton<AdminAuthService>();
+        await using var app = builder.Build();
+        app.UseMiddleware<AdminSessionMiddleware>();
+        ApiEndpoints.MapPluginPages(app);
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        var auth = app.Services.GetRequiredService<AdminAuthService>();
+        var prefix = $"/api/admin/plugins/{id}/";
+        var route = prefix + "dashboard/";
+        const string settings = "/api/admin/magpie/dashboards";
+        var check = settings + "/" + id + "/status";
+        (await client.GetAsync(check)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await client.GetAsync(settings)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var viewer = auth.Login("reader", password).SessionId!;
+        client.DefaultRequestHeaders.Add("Cookie", "router_admin_session=" + viewer);
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await client.GetAsync(check)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        client.DefaultRequestHeaders.Clear();
+        var admin = auth.Login("owner", password).SessionId!;
+        client.DefaultRequestHeaders.Add("Cookie", "router_admin_session=" + admin);
+        client.DefaultRequestHeaders.Add("Authorization", "Bearer " + Guid.NewGuid());
+        (await client.GetStringAsync(prefix + "page")).Should().Contain("magpie-dashboard").And.NotContain("panel:8081");
+        using var index = await client.GetAsync(route);
+        (await index.Content.ReadAsStringAsync()).Should().Be("<h1>OK</h1>");
+        index.Content.Headers.ContentType!.MediaType.Should().Be("application/octet-stream");
+        index.Headers.CacheControl!.NoStore.Should().BeTrue();
+        index.Headers.Contains("Set-Cookie").Should().BeFalse();
+        (await client.GetAsync(route + "assets/main.js?v=3")).EnsureSuccessStatusCode();
+        (await client.GetAsync(route + "redirect")).StatusCode.Should().Be(HttpStatusCode.BadGateway);
+        using var head = await client.SendAsync(new HttpRequestMessage(HttpMethod.Head, route));
+        head.StatusCode.Should().Be(HttpStatusCode.MethodNotAllowed);
+        (await client.PostAsync(route + "action", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await client.GetAsync(route + "a%2Fb")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var revision = DashboardSettings.Revision(builder.Configuration[setting]);
+        (await client.GetAsync(check)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        (await client.GetStringAsync(check + "?revision=" + revision)).Should().Contain("online").And.NotContain("<h1>");
+        (await client.GetStringAsync(settings)).Should().Contain(id).And.Contain(revision);
+        Task<HttpResponseMessage> Save(string address) => client.PutAsJsonAsync(settings + "/" + id, new { address, revision });
+        Task<HttpResponseMessage> Monitor(bool monitoring) => client.PutAsJsonAsync(settings + "/" + id, new { monitoring, revision });
+        (await Monitor(true)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await Save("http://panel:8081/v2/")).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var csrf = Guid.NewGuid().ToString("N");
+        client.DefaultRequestHeaders.Remove("Cookie");
+        client.DefaultRequestHeaders.Add("Cookie", $"router_admin_session={admin}; router_admin_csrf={csrf}");
+        client.DefaultRequestHeaders.Add("X-CSRF-Token", csrf);
+        (await Save("https://user@panel/")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var monitor = app.Services.GetRequiredService<DashboardMonitor>();
+        await monitor.RefreshAsync(CancellationToken.None);
+        monitor.Latest(id).Should().BeNull();
+        (await Monitor(true)).EnsureSuccessStatusCode();
+        await monitor.StartAsync(CancellationToken.None);
+        await firstEvent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await monitor.StopAsync(CancellationToken.None);
+        await monitor.RefreshAsync(CancellationToken.None);
+        monitor.Latest(id)!.Health.State.Should().Be("online");
+        events.Should().ContainSingle().Which.EventType.Should().Be("dashboard.monitor");
+        (await client.GetStringAsync(settings)).Should().Contain("online");
+        (await Save("http://panel:8081/v2/")).EnsureSuccessStatusCode();
+        monitor.Latest(id).Should().BeNull();
+        await monitor.RefreshAsync(CancellationToken.None);
+        monitor.Latest(id)!.Health.State.Should().Be("online");
+        client.DefaultRequestHeaders.Add("X-Panel-Revision", revision);
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        client.DefaultRequestHeaders.Remove("X-Panel-Revision");
+        (await client.GetAsync(route)).EnsureSuccessStatusCode();
+        revision = DashboardSettings.Revision(builder.Configuration[setting]);
+        (await Monitor(false)).EnsureSuccessStatusCode();
+        (await client.GetAsync(route)).EnsureSuccessStatusCode();
+        await monitor.RefreshAsync(CancellationToken.None);
+        monitor.Latest(id).Should().BeNull();
+        events.Last().Message.Should().Contain("停止");
+        (await Save("")).EnsureSuccessStatusCode();
+        if (knownPort)
+        {
+            var result = await client.GetFromJsonAsync<JsonElement>(check);
+            result.GetProperty("port").GetInt32().Should().Be(4390);
+            result.GetProperty("state").GetString().Should().BeOneOf("unbound", "listening");
+        }
+        else
+        {
+            (await client.GetAsync(check)).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            revision = "";
+            (await Monitor(true)).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        }
+        (await client.GetAsync(prefix + "page?direct=true")).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        auth.Logout(admin);
+        (await client.GetAsync(route + "assets/main.js")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        client.DefaultRequestHeaders.Clear();
+        client.DefaultRequestHeaders.Add("Cookie", "router_admin_session=" + auth.Login("owner", password).SessionId);
+        builder.Configuration[setting] = null;
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        builder.Configuration[setting] = "http://panel:8081/";
+        await fixture.Catalog.SetEnabledAsync(id, false);
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        app.Services.GetRequiredService<IOptionsMonitor<AuthOptions>>().CurrentValue.Admin.Enabled = false;
+        (await client.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await client.GetAsync(settings)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        reads.Should().Equal("/ui/", "/ui/assets/main.js?v=3", "/ui/redirect", "/ui/", "/ui/", "/v2/", "/v2/", "/v2/");
+    }
+
+    [TestMethod]
+    public async Task MagpieDashboardProxyForwardsFullRequestsWithSessionBoundToken()
+    {
+        await using var fixture = new Fixture();
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name = "magpie-workbuddy-tasks", version = "1.0.0",
+                magpie = new { page = new { file = "page/index.html" }, options = new { dashboardUrl = "" } }
+            }),
+            ["page/index.html"] = "<h1>Status</h1>"u8.ToArray()
+        });
+        var id = (await fixture.Service.UploadAsync(archive, CancellationToken.None)).PluginKey;
+
+        var calls = new List<(string Method, string Target, string Body, string ContentType,
+            string RequestedWith, string Cookie, string Authorization, string Origin, string Referer, string Host)>();
+        var upstream = WebApplication.CreateBuilder();
+        upstream.Logging.ClearProviders();
+        upstream.WebHost.UseTestServer();
+        await using var panel = upstream.Build();
+        panel.Run(async context =>
+        {
+            using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
+            var body = await reader.ReadToEndAsync();
+            calls.Add((context.Request.Method, context.Request.Path + context.Request.QueryString, body,
+                context.Request.ContentType ?? "", context.Request.Headers["X-WorkBuddy-Requested-With"].ToString(),
+                context.Request.Headers.Cookie.ToString(), context.Request.Headers.Authorization.ToString(),
+                context.Request.Headers.Origin.ToString(), context.Request.Headers.Referer.ToString(),
+                context.Request.Host.Value ?? ""));
+            context.Response.Headers.SetCookie = "upstream=1";
+            context.Response.Headers["X-Frame-Options"] = "DENY";
+            context.Response.Headers.CacheControl = "public, max-age=3600";
+            if (context.Request.Path == "/ui/redirect")
+            {
+                context.Response.Redirect("https://example.invalid");
+                return;
+            }
+            if (context.Request.Path == "/ui/api/events")
+            {
+                context.Response.ContentType = "text/event-stream";
+                await context.Response.WriteAsync("data: hello\n\n");
+                await context.Response.Body.FlushAsync();
+                await context.Response.WriteAsync("data: bye\n\n");
+                return;
+            }
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                method = context.Request.Method,
+                path = context.Request.Path.Value,
+                query = context.Request.QueryString.Value,
+                body
+            }));
+        });
+        await panel.StartAsync();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseTestServer();
+        var setting = "Plugins:Magpie:Dashboards:" + id;
+        builder.Configuration[setting] = "http://panel:8081/ui/";
+        builder.Services.AddCors(options => options.AddPolicy("v1",
+            policy => policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
+        builder.Services.AddSingleton<IPluginCatalog>(fixture.Catalog);
+        builder.Services.AddSingleton(Mock.Of<IConfigFileService>());
+        builder.Services.AddSingleton<DashboardProxyGrants>();
+        builder.Services.AddHttpClient("MagpieDashboardProxy")
+            .ConfigurePrimaryHttpMessageHandler(() => panel.GetTestServer().CreateHandler());
+        var password = Guid.NewGuid().ToString("N");
+        builder.Services.Configure<AuthOptions>(options => options.Admin.Users = [
+            new() { Username = "owner", Password = password },
+            new() { Username = "reader", Password = password, Roles = ["viewer"] }
+        ]);
+        builder.Services.AddSingleton<PasswordHasher>();
+        builder.Services.AddSingleton<AdminAuthService>();
+        await using var app = builder.Build();
+        app.UseCors("v1");
+        app.UseMiddleware<AdminSessionMiddleware>();
+        ApiEndpoints.MapPluginPages(app);
+        await app.StartAsync();
+
+        using var client = app.GetTestClient();
+        var auth = app.Services.GetRequiredService<AdminAuthService>();
+        var issue = $"/api/admin/magpie/dashboards/{id}/proxy";
+        (await client.PostAsync(issue, null)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var viewer = auth.Login("reader", password).SessionId!;
+        client.DefaultRequestHeaders.Add("Cookie", "router_admin_session=" + viewer);
+        (await client.PostAsync(issue, null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        client.DefaultRequestHeaders.Clear();
+        var admin = auth.Login("owner", password).SessionId!;
+        client.DefaultRequestHeaders.Add("Cookie", "router_admin_session=" + admin);
+        (await client.PostAsync(issue, null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        var csrf = Guid.NewGuid().ToString("N");
+        client.DefaultRequestHeaders.Clear();
+        client.DefaultRequestHeaders.Add("Cookie", $"router_admin_session={admin}; router_admin_csrf={csrf}");
+        client.DefaultRequestHeaders.Add("X-CSRF-Token", csrf);
+        using var issued = await client.PostAsync(issue, null);
+        issued.EnsureSuccessStatusCode();
+        var payload = await issued.Content.ReadFromJsonAsync<JsonElement>();
+        var url = payload.GetProperty("url").GetString()!;
+        url.Should().StartWith("/api/magpie/dashboard/").And.EndWith("/");
+        payload.GetProperty("revision").GetString().Should().Be(DashboardSettings.Revision(builder.Configuration[setting]));
+
+        using var frame = app.GetTestClient();
+        using (var state = new HttpRequestMessage(HttpMethod.Get, url + "api/state?refresh=1"))
+        {
+            state.Headers.Add("Cookie", "router_admin_session=" + admin);
+            state.Headers.Add("Authorization", "Bearer leaked");
+            state.Headers.Add("Origin", "http://evil.example");
+            state.Headers.Add("Referer", "http://evil.example/page");
+            using var response = await frame.SendAsync(state);
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            response.Headers.GetValues("Access-Control-Allow-Origin").Should().Equal("*");
+            response.Headers.Contains("Set-Cookie").Should().BeFalse();
+            response.Headers.Contains("X-Frame-Options").Should().BeFalse();
+            response.Headers.CacheControl!.NoStore.Should().BeTrue();
+            response.Headers.GetValues("Content-Security-Policy").Should().ContainSingle()
+                .Which.Should().Contain("sandbox").And.Contain("frame-ancestors 'self'");
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            json.RootElement.GetProperty("query").GetString().Should().Be("?refresh=1");
+        }
+        var read = calls[^1];
+        read.Method.Should().Be("GET");
+        read.Target.Should().Be("/ui/api/state?refresh=1");
+        read.Cookie.Should().BeEmpty();
+        read.Authorization.Should().BeEmpty();
+        read.Origin.Should().BeEmpty();
+        read.Referer.Should().BeEmpty();
+        read.Host.Should().Be("panel:8081");
+
+        using (var run = new HttpRequestMessage(HttpMethod.Post, url + "api/run?x=1")
+        {
+            Content = new StringContent("""{"legs":["daily"]}""", Encoding.UTF8, "application/json")
+        })
+        {
+            run.Headers.Add("X-WorkBuddy-Requested-With", "1");
+            using var response = await frame.SendAsync(run);
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            var echoed = await response.Content.ReadFromJsonAsync<JsonElement>();
+            echoed.GetProperty("method").GetString().Should().Be("POST");
+            echoed.GetProperty("query").GetString().Should().Be("?x=1");
+            echoed.GetProperty("body").GetString().Should().Be("""{"legs":["daily"]}""");
+        }
+        var write = calls[^1];
+        write.Method.Should().Be("POST");
+        write.Target.Should().Be("/ui/api/run?x=1");
+        write.ContentType.Should().StartWith("application/json");
+        write.RequestedWith.Should().Be("1");
+        write.Cookie.Should().BeEmpty();
+        write.Origin.Should().BeEmpty();
+
+        using (var preflight = new HttpRequestMessage(HttpMethod.Options, url + "api/run"))
+        {
+            preflight.Headers.Add("Origin", "null");
+            preflight.Headers.Add("Access-Control-Request-Method", "POST");
+            preflight.Headers.Add("Access-Control-Request-Headers", "x-workbuddy-requested-with,content-type");
+            using var response = await frame.SendAsync(preflight);
+            response.StatusCode.Should().Be(HttpStatusCode.NoContent);
+            response.Headers.GetValues("Access-Control-Allow-Origin").Should().Equal("*");
+            response.Headers.GetValues("Access-Control-Allow-Methods").Should().Contain(value => value.Contains("POST"));
+            response.Headers.GetValues("Access-Control-Allow-Headers")
+                .Should().Contain(value => value.Contains("x-workbuddy-requested-with", StringComparison.OrdinalIgnoreCase));
+        }
+        calls.Should().HaveCount(2);
+
+        using (var events = await frame.GetAsync(url + "api/events"))
+        {
+            events.StatusCode.Should().Be(HttpStatusCode.OK);
+            events.Content.Headers.ContentType!.MediaType.Should().Be("text/event-stream");
+            events.Headers.GetValues("X-Accel-Buffering").Should().Equal("no");
+            (await events.Content.ReadAsStringAsync()).Should().Be("data: hello\n\ndata: bye\n\n");
+        }
+        (await frame.GetAsync(url + "redirect")).StatusCode.Should().Be(HttpStatusCode.BadGateway);
+        (await frame.GetAsync(url + "a%2Fb")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await frame.GetAsync("/api/magpie/dashboard/not-a-token/api/state")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        builder.Configuration[setting] = "http://panel:8081/v2/";
+        (await frame.GetAsync(url + "api/state")).StatusCode.Should().Be(HttpStatusCode.Conflict);
+        builder.Configuration[setting] = "http://panel:8081/ui/";
+
+        auth.Logout(admin);
+        (await frame.GetAsync(url + "api/state")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        auth.Logout(viewer);
+        var nextAdmin = auth.Login("owner", password).SessionId!;
+        client.DefaultRequestHeaders.Remove("Cookie");
+        client.DefaultRequestHeaders.Add("Cookie", $"router_admin_session={nextAdmin}; router_admin_csrf={csrf}");
+        using var renewed = await client.PostAsync(issue, null);
+        renewed.EnsureSuccessStatusCode();
+        var nextUrl = (await renewed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("url").GetString()!;
+        await fixture.Catalog.SetEnabledAsync(id, false);
+        (await frame.GetAsync(nextUrl + "api/state")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        builder.Configuration[setting] = null;
+        await fixture.Catalog.SetEnabledAsync(id, true);
+        var thirdAdmin = auth.Login("owner", password).SessionId!;
+        client.DefaultRequestHeaders.Remove("Cookie");
+        client.DefaultRequestHeaders.Add("Cookie", $"router_admin_session={thirdAdmin}; router_admin_csrf={csrf}");
+        using var third = await client.PostAsync(issue, null);
+        (await third.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString().Should().Contain("看板转发地址");
+    }
+
+    [TestMethod]
+    public async Task MagpieProjectionDropsLegacyDuplicateAccountKeys()
+    {
+        const string accountId = "8994e4d8d3d3439ba36a1d3d1004a9fb";
+        const string uid = "65677a3c-978c-4b64-8341-a54a8909d6fe";
+        var auth = JsonSerializer.SerializeToElement(new Dictionary<string, object>
+        {
+            ["type"] = "oauth", ["accountId"] = "Nolan", ["uid"] = uid, ["access"] = "access-token"
+        });
+        var account = new Account
+        {
+            Id = accountId,
+            PluginKey = "magpie-workbuddy",
+            Platform = "workbuddy",
+            Label = "Nolan",
+            Credential = new MagpieCredential(accountId, auth)
+        };
+        var accounts = new Mock<IAccountService>();
+        accounts.Setup(service => service.QueryAsync(It.IsAny<AccountQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((AccountQuery query, CancellationToken _) =>
+                new PagedResult<Account>([account], query.Page, query.PageSize, 1));
+
+        await using var fixture = new Fixture(accounts.Object);
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name = "magpie-workbuddy-tasks", version = "1.0.0",
+                magpie = new { page = new { file = "page/index.html" }, options = new { dashboardUrl = "" } }
+            }),
+            ["page/index.html"] = "<h1>Tasks</h1>"u8.ToArray()
+        });
+        await fixture.Service.UploadAsync(archive, CancellationToken.None);
+        await fixture.Catalog.ReloadAsync(null, CancellationToken.None);
+
+        var root = Path.Combine(fixture.Root, ".magpie");
+        Directory.CreateDirectory(root);
+        var authPath = Path.Combine(root, "plugin-auth.json");
+        var projectedKey = "workbuddy#" + accountId;
+        var legacy = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [projectedKey] = auth,
+            ["workbuddy"] = auth,
+            ["workbuddy#external"] = JsonSerializer.SerializeToElement(new Dictionary<string, object>
+            {
+                ["type"] = "oauth", ["accountId"] = "Other", ["uid"] = "external-uid", ["access"] = "other"
+            })
+        });
+        await File.WriteAllTextAsync(authPath, legacy);
+
+        await fixture.Catalog.ReloadAsync(null, CancellationToken.None);
+
+        using var saved = JsonDocument.Parse(await File.ReadAllTextAsync(authPath));
+        saved.RootElement.EnumerateObject().Select(item => item.Name)
+            .Should().BeEquivalentTo(projectedKey, "workbuddy#external");
+        using var keys = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(root, "plugin-auth-keys.json")));
+        keys.RootElement.EnumerateArray().Select(item => item.GetString()!).Should().Equal(projectedKey);
+    }
+
+    [TestMethod]
+    public async Task MagpiePagePublishesLocalAssetsOnlyWhileEnabled()
+    {
+        await using var fixture = new Fixture();
+        const string id = "magpie-page-usage";
+        var manifest = new
+        {
+            name = "@magpie-community/page-usage", version = "1.0.0",
+            magpie = new
+            {
+                page = new { file = "page/index.html", titles = new { zh = "用量速览" } },
+                permissions = new[] { "usage:summary" }, options = new { period = "today" }
+            }
+        };
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest),
+            ["page/index.html"] = "<script src='app.js'></script>"u8.ToArray(),
+            ["page/app.js"] = "magpie.ready"u8.ToArray(),
+            ["other.js"] = [0]
+        });
+        var plugin = await fixture.Service.UploadAsync(archive, CancellationToken.None);
+        plugin.Runtime.Should().Be("magpie-page");
+        plugin.HasMainPage.Should().BeTrue();
+        plugin.MainPageTitle.Should().Be("用量速览");
+        fixture.Catalog.GetMainPage(id).Should().BeNull();
+        var page = fixture.Catalog.GetMagpiePage(id)!;
+        page.Files.Should().ContainSingle().Which.Key.Should().Be("app.js");
+        page.Permissions.Should().Equal("usage:summary");
+        page.Options["period"]!.ToString().Should().Be("today");
+        await fixture.Catalog.SetEnabledAsync(id, false);
+        fixture.Catalog.GetMagpiePage(id).Should().BeNull();
+        await fixture.Catalog.SetEnabledAsync(id, true);
+        fixture.Catalog.GetMagpiePage(id)!.Html.Should().Contain("app.js");
+    }
+
+    [TestMethod]
+    public async Task MagpiePageAllowsOfficialHostReadPermissions()
+    {
+        await using var fixture = new Fixture();
+        string[] permissions = ["usage:summary", "usage:day", "providers:list"];
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name = "@magpie-community/page-day-card", version = "1.0.0",
+                magpie = new { page = new { file = "page/index.html" }, permissions }
+            }),
+            ["page/index.html"] = "<script src='app.js'></script>"u8.ToArray(),
+            ["page/app.js"] = "magpie.ready"u8.ToArray()
+        });
+        var plugin = await fixture.Service.UploadAsync(archive, CancellationToken.None);
+        plugin.Runtime.Should().Be("magpie-page");
+        fixture.Catalog.GetMagpiePage(plugin.PluginKey)!.Permissions.Should().Equal(permissions);
+    }
+
+    [TestMethod]
+    [DataRow("page/../index.html", null, "*页面入口*", false)]
+    [DataRow("page/index.html", "./server.js", "*本地服务*", false)]
+    [DataRow("page/index.html", "./server.js", "*本地服务*", true)]
+    [DataRow("page/index.html", null, "*额外的宿主读取权限*", true)]
+    public async Task MagpieRejectsUnsupportedPageBeforeInstallation(string file, string? service, string message, bool dashboard)
+    {
+        await using var fixture = new Fixture();
+        string[] permissions = dashboard && service is null ? ["unknown"] : [];
+        using var archive = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name = dashboard ? "demo" : "@magpie-community/page-demo", version = "1.0.0",
+                main = dashboard ? "./index.mjs" : null,
+                magpie = new
+                {
+                    page = new { file, service }, options = dashboard ? new { dashboardUrl = "" } : null,
+                    permissions
+                }
+            })
+        });
+        Func<Task> install = () => fixture.Service.UploadAsync(archive, CancellationToken.None);
+        await install.Should().ThrowAsync<InvalidDataException>().WithMessage(message);
+        fixture.Catalog.All.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task MagpieMarketListsUnsupportedKindsAndVerifiesArchiveBeforeLoading()
+    {
+        await using var fixture = new Fixture();
+        var factory = new Mock<IHttpClientFactory>();
+        using var handler = new MagpieRegistry();
+        factory.Setup(c => c.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        using var market = new PluginReleaseService(factory.Object, fixture.Catalog);
+        var listings = await market.MagpieMarketAsync("community", CancellationToken.None);
+        listings.Select(item => item.Id).Should().Equal("magpie-alpha", "magpie-page-chat", "magpie-guard");
+        listings[2].Unsupported.Should().Contain("中间件");
+        Func<Task> middleware = () => market.InstallMagpieAsync(new("community", listings[2].Package), CancellationToken.None);
+        await middleware.Should().ThrowAsync<InvalidOperationException>().WithMessage("*中间件*");
+        var tagged = await market.MagpieMarketAsync("tagged", CancellationToken.None);
+        tagged.Select(item => item.Kind).Should().Equal("tools", "middleware", "page", "privacy", "agent", "provider", "page");
+        tagged[^1].Id.Should().Be("magpie-page-magpie-workbuddy-plus");
+        tagged[0].Repository.Should().BeNull();
+        tagged[2].Repository.Should().Be("team/overview");
+        tagged[2].Package.Should().Be("@team/overview");
+        listings[1].Unsupported.Should().Contain("本地服务");
+        Func<Task> unsupported = () => market.InstallMagpieAsync(new("community", listings[1].Package), CancellationToken.None);
+        await unsupported.Should().ThrowAsync<InvalidOperationException>().WithMessage("*本地服务*");
+        Func<Task> stale = () => market.InstallMagpieAsync(new("community", listings[0].Package, "0.1.0"), CancellationToken.None);
+        await stale.Should().ThrowAsync<InvalidOperationException>().WithMessage("*版本已变更*");
+        Func<Task> install = () => market.InstallMagpieAsync(new("community", listings[0].Package, "1.0.0", handler.Integrity), CancellationToken.None);
+        await install.Should().ThrowAsync<InvalidDataException>().WithMessage("*SHA-512*");
+        fixture.Catalog.All.Should().BeEmpty();
+        handler.BadHash = false;
+        handler.Archive = MagpieTar("package/../outside.js");
+        await install.Should().ThrowAsync<InvalidDataException>().WithMessage("*非法路径*");
+        if (MagpieBun.Status(null).ResolvedPath is not null)
+        {
+            handler.Archive = MagpieTar("package/index.mjs");
+            await install();
+            fixture.Catalog.Get("magpie-alpha")!.State.Should().Be("Active");
+        }
+    }
+
+    [TestMethod]
+    public async Task MagpieMarketAcceptsCatalogKindWhenManifestHasExtraCapabilities()
+    {
+        await using var fixture = new Fixture();
+        var factory = new Mock<IHttpClientFactory>();
+        using var handler = new MagpieRegistry { IncludeCompatibilityCases = true };
+        factory.Setup(c => c.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        using var market = new PluginReleaseService(factory.Object, fixture.Catalog);
+        var listings = await market.MagpieMarketAsync("community", CancellationToken.None);
+
+        var page = listings.Single(item => item.Package == "@magpie-community/page-main");
+        page.Kind.Should().Be("page");
+        page.Id.Should().Be("magpie-page-main");
+        page.Unsupported.Should().BeNull();
+        page.ReadsUsage.Should().BeTrue();
+
+        var tools = listings.Single(item => item.Package == "@magpie-community/magpie-magnific-api");
+        tools.Kind.Should().Be("provider");
+        tools.Id.Should().Be("magpie-magnific-api");
+        tools.Unsupported.Should().BeNull();
+
+        var service = listings.Single(item => item.Package == "@magpie-community/page-harnessweight");
+        service.Kind.Should().Be("page");
+        service.Unsupported.Should().Contain("本地服务").And.NotContain("类型不一致");
+    }
+
+    private static byte[] MagpieTar(string path)
+    {
+        using var stream = new MemoryStream();
+        using var package = MagpieZip("alpha");
+        using var zip = new ZipArchive(package, ZipArchiveMode.Read);
+        using (var gzip = new GZipStream(stream, CompressionLevel.Fastest, true))
+        using (var writer = new TarWriter(gzip))
+        {
+            foreach (var entry in zip.Entries)
+            {
+                using var input = entry.Open();
+                using var data = new MemoryStream();
+                input.CopyTo(data);
+                data.Position = 0;
+                var name = entry.Name == "package.json" ? "package/package.json" : path;
+                writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, name) { DataStream = data });
+            }
+        }
+        return stream.ToArray();
+    }
+
+    private sealed class MagpieRegistry : HttpMessageHandler
+    {
+        private const string Commit = "0123456789abcdef0123456789abcdef01234567";
+        public byte[] Archive { get; set; } = [1, 2, 3];
+        public bool BadHash { get; set; } = true;
+        public bool IncludeCompatibilityCases { get; set; }
+        public string Integrity => "sha512-" + Convert.ToBase64String(SHA512.HashData(BadHash ? Array.Empty<byte>() : Archive));
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            const string name = "@magpie-community/alpha";
+            const string page = "@magpie-community/page-chat";
+            var gitPage = new { name = "@team/overview", version = "1.2.0", magpie = new { page = new { file = "page/index.html" } } };
+            var dashboard = new
+            {
+                name = "magpie-workbuddy-tasks", version = "0.4.16", main = "./index.mjs",
+                keywords = new[] { "opencode-plugin", "magpie-plugin" },
+                magpie = new
+                {
+                    maxConcurrency = 1, permissions = Array.Empty<string>(),
+                    page = new { file = "page/index.html", title = "WorkBuddy 任务" },
+                    options = new { dashboardUrl = "", listenAddress = "", port = "" }
+                }
+            };
+            var integrity = Integrity;
+            var registryPlugins = new List<object>
+            {
+                new { package = name, providers = new List<string> { "alpha" } },
+                new { package = page, kind = "page" },
+                new { package = "@magpie-community/guard", kind = "middleware" },
+                new { package = "@magpie-community/opencode-agy-cli-auth" }
+            };
+            var packages = new Dictionary<string, object>
+            {
+                [name] = Release(new { name, version = "1.0.0" }),
+                [page] = Release(new { name = page, version = "1.0.0", magpie = new { page = new { file = "page/index.html", service = "server.js" } } })
+            };
+            if (IncludeCompatibilityCases)
+            {
+                registryPlugins.AddRange([
+                    new { package = "@magpie-community/page-main", kind = "page" },
+                    new { package = "@magpie-community/magpie-magnific-api", providers = new List<string> { "magnific" } },
+                    new { package = "@magpie-community/page-harnessweight", kind = "page" }
+                ]);
+                packages["@magpie-community/page-main"] = Release(new
+                {
+                    name = "@magpie-community/page-main", version = "1.0.0", main = "./index.mjs",
+                    keywords = new[] { "magpie-page" },
+                    magpie = new { page = new { file = "page/index.html" }, permissions = new[] { "usage:day" } }
+                });
+                packages["@magpie-community/magpie-magnific-api"] = Release(new
+                {
+                    name = "@magpie-community/magpie-magnific-api", version = "1.0.0", main = "./index.mjs",
+                    keywords = new[] { "magpie-tools" }
+                });
+                packages["@magpie-community/page-harnessweight"] = Release(new
+                {
+                    name = "@magpie-community/page-harnessweight", version = "1.0.0", main = "./index.mjs",
+                    magpie = new { page = new { file = "page/index.html", service = new { port = 3496 } } }
+                });
+            }
+            HttpContent content = request.RequestUri!.AbsoluteUri switch
+            {
+                "https://example.org/registry.json" or "https://raw.githubusercontent.com/magpie-community/plugins/main/registry.json" =>
+                    JsonContent.Create(new { plugins = registryPlugins }),
+                "https://usemagpie.ai/api/plugins/tagged" => JsonContent.Create(new
+                {
+                    version = 1,
+                    plugins = new object[] {
+                        new { package = "tools", spec = "tools", repo = "team/tools", toolKind = true },
+                        new { package = "hooks", spec = "hooks", repo = "team/hooks", kind = "hooks" },
+                        new { package = gitPage.name, spec = "github:team/overview", repo = "team/overview", kind = "page" },
+                        new { package = "privacy", spec = "privacy", repo = "team/privacy", kind = "privacy" },
+                        new { package = "agent", spec = "agent", repo = "team/agent", kind = "agent" },
+                        new { package = "demo", spec = "demo", repo = "team/demo" },
+                        new { package = "demo", spec = "demo", repo = "team/demo" },
+                        new { package = "magpie-workbuddy-plus", spec = "magpie-workbuddy-plus", repo = "sabercomo/magpie-workbuddy-plus" },
+                        new { package = "bad", spec = "github:team/different", repo = "team/bad" } }
+                }),
+                "https://raw.githubusercontent.com/magpie-community/plugins/dist/index.json" => JsonContent.Create(new { packages }),
+                "https://raw.githubusercontent.com/magpie-community/plugins/dist/tgz/magpie-community-alpha-1.0.0.tgz" => new ByteArrayContent(Archive),
+                "https://registry.npmjs.org/@magpie-community%2Falpha/1.0.0" or "https://registry.npmjs.org/@magpie-community%2Falpha/latest" =>
+                    JsonContent.Create(new { name, version = "1.0.0", dist = new { integrity, tarball = "https://registry.npmjs.org/alpha/-/alpha.tgz" } }),
+                "https://registry.npmjs.org/alpha/-/alpha.tgz" => new ByteArrayContent(Archive),
+                "https://api.github.com/repos/team/overview/commits/HEAD" => JsonContent.Create(new { sha = Commit }),
+                "https://api.github.com/repos/jichie/magpie-workbuddy-tasks/commits/HEAD" => JsonContent.Create(new { sha = Commit }),
+                "https://raw.githubusercontent.com/jichie/magpie-workbuddy-tasks/" + Commit + "/package.json" => JsonContent.Create(dashboard),
+                "https://codeload.github.com/jichie/magpie-workbuddy-tasks/zip/" + Commit => new StreamContent(Zip(new()
+                {
+                    ["tasks/package.json"] = JsonSerializer.SerializeToUtf8Bytes(dashboard),
+                    ["tasks/page/index.html"] = "<main>Dashboard</main>"u8.ToArray(),
+                    ["tasks/page/app.js"] = "magpie.ready"u8.ToArray(),
+                    ["tasks/index.mjs"] = """
+                        export const WorkBuddyTasksPlugin = async () => ({
+                          tool: {
+                            workbuddy_tasks_status: {
+                              description: 'WorkBuddy tasks status',
+                              args: {},
+                              execute: async () => JSON.stringify({ backend: 'running', pid: process.pid })
+                            }
+                          }
+                        })
+                        """u8.ToArray(),
+                    ["tasks/daemon.mjs"] = "export const running = true"u8.ToArray()
+                })),
+                "https://raw.githubusercontent.com/team/overview/" + Commit + "/package.json" => JsonContent.Create(gitPage),
+                "https://codeload.github.com/team/overview/zip/" + Commit => new StreamContent(Zip(new()
+                {
+                    ["overview-source/package.json"] = JsonSerializer.SerializeToUtf8Bytes(gitPage),
+                    ["overview-source/page/index.html"] = "<main>Overview</main>"u8.ToArray()
+                })),
+                _ => throw new InvalidOperationException("Unexpected download")
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+
+            object Release(object manifest) => new { latest = "1.0.0",
+                versions = new Dictionary<string, object> { ["1.0.0"] = new { manifest, integrity, file = "tgz/magpie-community-alpha-1.0.0.tgz" } } };
+        }
+    }
+
+    [TestMethod]
+    public async Task MagpieApiLoginPersistsCompleteAuthButExposesOnlyIdentityAndReusesSingleAccount()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun for Magpie login tests.");
+        await using var fixture = new Fixture();
+        using var zip = MagpieZip("demo", single: true);
+        var token = CancellationToken.None;
+        await fixture.Service.UploadAsync(zip, token);
+        var key = Guid.NewGuid().ToString("N");
+        async Task<Dictionary<string, object?>> Login(object identity, string expected)
+        {
+            var inputs = new Dictionary<string, string> { ["identity"] = JsonSerializer.Serialize(identity) };
+            await fixture.Catalog.MagpieLoginAsync("magpie-demo", new("apiKey", "demo", Method: 2, Inputs: inputs, Key: key), token);
+            var account = fixture.Linked.Single();
+            account.Label.Should().Be(expected);
+            var stored = (MagpieCredential)account.Credential;
+            var encoded = CredentialCodec.Encode(stored);
+            var restored = (MagpieCredential)CredentialCodec.Decode(encoded.Kind, encoded.Json, account.Id);
+            restored.Auth.GetProperty("key").GetString().Should().Be(key);
+            JsonSerializer.Serialize(stored).Should().NotContain(key);
+            var fields = MagpieAccounts.Summary(restored);
+            fields["authType"].Should().Be("api");
+            fields.Values.Should().NotContain(key);
+            fields.Keys.Should().OnlyContain(k => k == "refreshSupported" || k == "authType" || k == "hint" || k == "accountId" || k == "uid");
+            return fields;
+        }
+
+        var named = await Login(new { accountId = "Tabbit demo", metadata = new { userId = 42, apiKey = key } }, "Tabbit demo");
+        named["uid"].Should().Be("42");
+        var email = await Login(new { accountId = "  ", metadata = new { email = "demo@example.org" } }, "demo@example.org");
+        email.Should().NotContainKey("uid");
+        await Login(new { metadata = new { username = "demo-user" } }, "demo-user");
+        await Login(new { metadata = new { accountId = "legacy-name" } }, "legacy-name");
+        await Login(new { uid = 123 }, "123");
+        var masked = await Login(new { accountId = key, metadata = new { username = key } }, "API Key ····" + key[^4..]);
+        masked.Should().NotContainKey("accountId");
+    }
+
+    [TestMethod]
+    public async Task MagpieRefreshAndExplicitReauthorizationKeepTheHostAccountAndPersistExpiry()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun for Magpie login tests.");
+        await using var fixture = new Fixture();
+        using var zip = MagpieZip("renew");
+        var token = CancellationToken.None;
+        await fixture.Service.UploadAsync(zip, token);
+        const string plugin = "magpie-renew";
+        var login = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(plugin,
+            new("authorize", "renew", Method: 1), token));
+        await fixture.Catalog.MagpieLoginAsync(plugin, new("callback", "renew", Method: 1,
+            Generation: login.GetProperty("generation").GetString(), Session: login.GetProperty("session").GetString(),
+            Code: JsonSerializer.Serialize(new { accountId = "demo", expires = 1, enterpriseId = "team" })), token);
+        var account = fixture.Linked.Single();
+        var terminal = fixture.Platforms.Get("renew")!.Terminal;
+        var originalId = account.Id;
+        account.ExpiresAt.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(1));
+        var checks = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => terminal.ValidateCredentialAsync(account.Credential, token)));
+        checks.Should().OnlyContain(result => result.Success);
+        account.CredentialVersion.Should().Be(2);
+        account.ExpiresAt.Should().BeAfter(DateTimeOffset.UtcNow);
+        var afterRefresh = ((MagpieCredential)account.Credential).Auth;
+        afterRefresh.GetProperty("renewed").GetBoolean().Should().BeTrue();
+        afterRefresh.GetProperty("enterpriseId").GetString().Should().Be("team");
+        account.Status.State = ResourceState.Disabled;
+        await fixture.Catalog.SyncMagpieAccountAsync(account, token);
+        (await terminal.ValidateCredentialAsync(account.Credential, token)).Success.Should().BeFalse();
+        await fixture.Catalog.MagpieLoginAsync(plugin, new("apiKey", "renew", Key: Guid.NewGuid().ToString("N"), AccountId: originalId), token);
+        fixture.Linked.Should().ContainSingle().Which.Id.Should().Be(originalId);
+        account.Status.State.Should().Be(ResourceState.Disabled);
+        account.ExpiresAt.Should().BeNull();
+        account.CredentialVersion.Should().Be(3);
+        ((MagpieCredential)account.Credential).Auth.GetProperty("type").GetString().Should().Be("api");
+        account.Status.State = ResourceState.Active;
+        await fixture.Catalog.SyncMagpieAccountAsync(account, token);
+        (await terminal.ValidateCredentialAsync(account.Credential, token)).Success.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public async Task MagpieMigratesLinkedAccountsOnceAndRoutesByHostIdAfterReload()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun for Magpie login tests.");
+        await using var fixture = new Fixture();
+        using var zip = MagpieZip("workbuddy");
+        var token = CancellationToken.None;
+        await fixture.Service.UploadAsync(zip, token);
+        const string plugin = "magpie-workbuddy";
+        async Task<string> Login(string name, string team)
+        {
+            var login = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(plugin,
+                new("authorize", "workbuddy", Method: 1), token));
+            var result = await fixture.Catalog.MagpieLoginAsync(plugin, new("callback", "workbuddy", Method: 1,
+                Generation: login.GetProperty("generation").GetString(), Session: login.GetProperty("session").GetString(),
+                Code: JsonSerializer.Serialize(new { accountId = name, uid = "user-1", enterpriseId = team })), token);
+            return JsonSerializer.SerializeToElement(result).GetProperty("label").GetString()!;
+        }
+
+        (await Login("测试用户", "team-a")).Should().Be("测试用户");
+        var account = fixture.Linked.Single();
+        var auth = Path.Combine(fixture.Root, ".magpie", "plugin-auth.json");
+        File.Exists(auth).Should().BeFalse();
+        var stored = (MagpieCredential)account.Credential;
+        var fields = MagpieAccounts.Summary(stored);
+        fields.Keys.Should().BeEquivalentTo("refreshSupported", "authType", "accountId", "uid");
+        fields["refreshSupported"].Should().Be(true);
+        fields["authType"].Should().Be("oauth");
+        fields["accountId"].Should().Be("测试用户");
+        fields["uid"].Should().Be("user-1");
+
+        var legacy = JsonSerializer.Serialize(new Dictionary<string, JsonElement> { ["workbuddy"] = stored.Auth, ["workbuddy#deleted"] = stored.Auth });
+        await File.WriteAllTextAsync(auth, legacy);
+        account.Label = "workbuddy";
+        account.Credential = new CustomCredential(new Dictionary<string, string?> { ["magpieAccount"] = "workbuddy" });
+        await fixture.Catalog.ReloadAsync(plugin);
+        account.Label.Should().Be("测试用户");
+        MagpieAccounts.Summary((MagpieCredential)account.Credential).Should().BeEquivalentTo(fields);
+        ((MagpieCredential)account.Credential).Auth.GetProperty("enterpriseId").GetString().Should().Be("team-a");
+
+        account.Label = "开发组";
+        (await Login("新昵称", "team-a")).Should().Be("开发组");
+        fixture.Linked.Should().ContainSingle();
+        MagpieAccounts.Summary((MagpieCredential)account.Credential)["accountId"].Should().Be("新昵称");
+        (await Login("新昵称", "team-b")).Should().Be("新昵称");
+        fixture.Linked.Should().HaveCount(2);
+        ((MagpieCredential)fixture.Linked[1].Credential).RouterAccountId.Should().Be(fixture.Linked[1].Id);
+        (await File.ReadAllTextAsync(auth)).Should().Be(legacy);
+        File.Move(auth, auth + ".offline");
+        await fixture.Catalog.ReloadAsync(plugin);
+        await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
+        foreach (var linked in fixture.Linked)
+        {
+            var response = await fixture.Platforms.Get("workbuddy")!.Terminal.InvokeAsync(new PluginAttemptContext
+            {
+                Account = linked, PlatformName = "workbuddy", PluginKey = plugin, HttpClient = http,
+                Request = new AdapterRequest { Model = "model", OriginalBody = JsonSerializer.SerializeToElement(new { model = "model" }) },
+                CancellationToken = token
+            });
+            Encoding.UTF8.GetString(response.Response.RawContent!).Should().Be(linked == account ? "team-a" : "team-b");
+        }
+        fixture.Linked.RemoveAt(1);
+        await fixture.Catalog.ReloadAsync(plugin);
+        fixture.Linked.Should().ContainSingle().Which.Label.Should().Be("开发组");
+        File.Move(auth + ".offline", auth);
+        fixture.Linked.Clear();
+        await fixture.Catalog.ReloadAsync(plugin);
+        fixture.Linked.Should().BeEmpty();
+        (await fixture.Platforms.Get("workbuddy")!.Terminal.ValidateCredentialAsync(account.Credential, token)).Success.Should().BeFalse();
+    }
+
+    [TestMethod]
+    public async Task MagpieAggregatesReasoningSignaturesAndToolArguments()
+    {
+        var messages = """
+            data: {"type":"content_block_delta","index":0,"delta":{"thinking":"思考"}}
+
+            data: {"type":"content_block_delta","index":0,"delta":{"signature":"signature"}}
+
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"test","input":{}}}
+
+            data: {"type":"content_block_delta","index":1,"delta":{"partial_json":"{"}}
+
+            data: {"type":"content_block_delta","index":1,"delta":{"partial_json":"}"}}
+
+            data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+            data: {"type":"message_stop"}
+
+
+            """u8.ToArray();
+        using var messageStream = new MemoryStream(messages);
+        var result = await MagpieCompletion.ReadAsync(messageStream, new() { Endpoint = "/v1/messages" }, TimeSpan.FromSeconds(5), CancellationToken.None);
+        result.ReasoningSignature.Should().Be("signature");
+        result.ReasoningContent.Should().Be("思考");
+        result.ToolCalls.Should().ContainSingle().Which.Should().Be(new AdapterToolCall(1, "call", "test", "{}"));
+
+        var chat = """
+            data: {"choices":[{"delta":{"reasoning":"思考","tool_calls":[{"index":0,"id":"call","function":{"name":"test","arguments":"{"}}]}}]}
+
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+
+            data: [DONE]
+
+
+            """u8.ToArray();
+        using var chatStream = new MemoryStream(chat);
+        result = await MagpieCompletion.ReadAsync(chatStream, new(), TimeSpan.FromSeconds(5), CancellationToken.None);
+        result.ReasoningContent.Should().Be("思考");
+        result.ToolCalls.Should().ContainSingle().Which.Should().Be(new AdapterToolCall(0, "call", "test", "{}"));
+    }
+
+    [TestMethod]
+    public async Task MagpieWorkBuddyStreamsUpstreamAndReturnsJsonToTestWindow()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun to run the integration test.");
+        await using var fixture = new Fixture();
+        using var zip = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new { name = "@magpie-community/opencode-workbuddy-auth", version = "0.2.92", main = "./index.mjs" }),
+            ["index.mjs"] = """
+                export const Plugin = async () => ({
+                  config: async cfg => {
+                    cfg.provider.workbuddy = { name: 'WorkBuddy', api: 'https://test.invalid/v2', npm: '@ai-sdk/openai-compatible',
+                      models: { chat: {name:'Chat'}, native: {name:'Native', provider:{npm:'@ai-sdk/anthropic',api:'https://test.invalid/v1'}} } }
+                  },
+                  auth: { provider: 'workbuddy', methods: [{type:'api',label:'Key'}], loader: async () => ({
+                    baseURL:'', fetch: async (url, init) => {
+                      const body = JSON.parse(init.body)
+                      const native = body.model === 'native'
+                      const path = native ? '/v1/messages' : '/v2/chat/completions'
+                      if (!body.stream || url !== 'https://test.invalid' + path || !body.messages?.length ||
+                          (native && (!body.max_tokens || !init.headers.get('anthropic-version'))))
+                        return Response.json({error:'请求内容不合法'}, {status:400})
+                      const prompt = body.messages[0].content
+                      if (prompt === 'forbidden') return Response.json({error:'forbidden'}, {status:403})
+                      const frames = native ? [
+                        {type:'message_start', message:{usage:{input_tokens:2}}},
+                        {type:'content_block_start', index:0, content_block:{type:'text',text:''}},
+                        {type:'content_block_delta', index:0, delta:{type:'text_delta',text:'回答'}},
+                        {type:'content_block_stop', index:0},
+                        {type:'message_delta', delta:{stop_reason:'end_turn'}, usage:{output_tokens:3}},
+                        {type:'message_stop'}
+                      ] : [
+                        {choices:[{index:0,delta:{content:'回',tool_calls:[]},finish_reason:''}]},
+                        {choices:[{index:0,delta:{content:'答'},finish_reason:'stop'}]},
+                        {choices:[],usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5}},
+                        '[DONE]'
+                      ]
+                      if (prompt === 'truncated') frames.length = 1
+                      if (prompt === 'error') frames.splice(1, 0, {type:'error',error:{message:'failed'}})
+                      const events = frames.map(f => 'data: ' + (typeof f === 'string' ? f : JSON.stringify(f)) + '\r\n\r\n')
+                      return new Response(events.join(''), {headers:{'content-type':'text/event-stream; charset=utf-8'}})
+                    }
+                  }) }
+                })
+                """u8.ToArray()
+        });
+        var token = CancellationToken.None;
+        var plugin = await fixture.Service.UploadAsync(zip, token);
+        await fixture.Catalog.MagpieLoginAsync(plugin.PluginKey, new("apiKey", "workbuddy", Key: Guid.NewGuid().ToString("N")), token);
+        var terminal = fixture.Platforms.Get("workbuddy")!.Terminal;
+        var models = await terminal.GetModelsAsync(new(), token);
+        models.Single(m => m.Id == "native").PreferredEndpoint.Should().Be("/v1/messages");
+        models.Single(m => m.Id == "chat").PreferredEndpoint.Should().Be("/v1/chat/completions");
+        await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
+        async Task<AdapterResponse> Send(string model, TestEndpoint endpoint, string prompt = "你好", bool stream = false)
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["model"] = "workbuddy/" + model, ["stream"] = stream,
+                ["messages"] = new[] { new { role = "user", content = prompt } }
+            };
+            if (endpoint == TestEndpoint.AnthropicMessages) payload["max_tokens"] = 1024;
+            var request = RequestParser.Parse(JsonSerializer.SerializeToElement(payload), endpoint);
+            request.Model = model;
+            var result = await terminal.InvokeAsync(new PluginAttemptContext
+            {
+                Account = fixture.Linked.Single(), PlatformName = "workbuddy", PluginKey = plugin.PluginKey,
+                Request = request, HttpClient = http, CancellationToken = token
+            });
+            return result.Response;
+        }
+
+        foreach (var (model, endpoint) in new[] { ("chat", TestEndpoint.ChatCompletions), ("native", TestEndpoint.AnthropicMessages) })
+        {
+            var response = await Send(model, endpoint);
+            response.StatusCode.Should().Be(200);
+            response.IsStreaming.Should().BeFalse();
+            var context = new DefaultHttpContext();
+            using var buffer = new MemoryStream();
+            context.Response.Body = buffer;
+            await ProtocolResponseWriter.WriteAsync(context, response, endpoint, model, token);
+            var json = JsonSerializer.Deserialize<JsonElement>(buffer.ToArray());
+            var text = model == "native" ? json.GetProperty("content")[0].GetProperty("text")
+                : json.GetProperty("choices")[0].GetProperty("message").GetProperty("content");
+            text.GetString().Should().Be("回答");
+            response.Usage.Should().Be(new Usage(2, 3, 5));
+            (await Send(model, endpoint, "truncated")).StatusCode.Should().Be(502);
+            (await Send(model, endpoint, "error")).StatusCode.Should().Be(502);
+            (await Send(model, endpoint, "forbidden")).StatusCode.Should().Be(403);
+        }
+        (await Send("native", TestEndpoint.ChatCompletions)).Error.Should().Contain("/v1/messages");
+        var streamed = await Send("chat", TestEndpoint.ChatCompletions, stream: true);
+        await using (streamed.Lifetime!)
+        {
+            streamed.IsStreaming.Should().BeTrue();
+            var raw = new StringBuilder();
+            await foreach (var part in streamed.RawStream!) raw.Append(Encoding.UTF8.GetString(part.Span));
+            raw.ToString().Should().EndWith("data: [DONE]\r\n\r\n");
+        }
+    }
+
+    [TestMethod]
+    public async Task MagpieOpencodeZenFreeRejectsNonNativeEndpoint()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun to run the integration test.");
+        await using var fixture = new Fixture();
+        using var zip = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new { name = "@magpie-community/opencode-zen-free-auth", version = "0.1.42", main = "./index.mjs" }),
+            ["index.mjs"] = """
+                export const Plugin = async () => ({
+                  config: async cfg => {
+                    cfg.provider['opencode-zen-free'] = { name: 'OpenCode Zen Free', api: 'https://test.invalid/v1', npm: '@ai-sdk/openai-compatible',
+                      models: { 'chat-only': { name: 'Chat Only' } } }
+                  },
+                  auth: { provider: 'opencode-zen-free', methods: [{type:'api',label:'Key'}], loader: async () => ({
+                    baseURL: 'https://test.invalid/v1', fetch: async (url, init) => {
+                      const body = JSON.parse(init.body)
+                      if (!url.endsWith('/chat/completions'))
+                        throw new Error('Model is not an available free model for this protocol. Refresh the model list.')
+                      return Response.json({ model: body.model })
+                    }
+                  }) }
+                })
+                """u8.ToArray()
+        });
+        var token = CancellationToken.None;
+        var plugin = await fixture.Service.UploadAsync(zip, token);
+        await fixture.Catalog.MagpieLoginAsync(plugin.PluginKey, new("apiKey", "opencode-zen-free", Key: Guid.NewGuid().ToString("N")), token);
+        var terminal = fixture.Platforms.Get("opencode-zen-free")!.Terminal;
+        await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
+        async Task<AdapterResponse> Send(TestEndpoint endpoint)
+        {
+            var payload = endpoint == TestEndpoint.Responses
+                ? JsonSerializer.SerializeToElement(new { model = "chat-only", input = "hi" })
+                : JsonSerializer.SerializeToElement(new { model = "chat-only", messages = new[] { new { role = "user", content = "hi" } } });
+            var request = RequestParser.Parse(payload, endpoint);
+            request.Model = "chat-only";
+            var result = await terminal.InvokeAsync(new PluginAttemptContext
+            {
+                Account = fixture.Linked.Single(), PlatformName = "opencode-zen-free", PluginKey = plugin.PluginKey,
+                Request = request, HttpClient = http, CancellationToken = token
+            });
+            return result.Response;
+        }
+        var wrong = await Send(TestEndpoint.Responses);
+        wrong.StatusCode.Should().Be(400);
+        wrong.Error.Should().Contain("/v1/chat/completions");
+        var right = await Send(TestEndpoint.ChatCompletions);
+        right.StatusCode.Should().Be(200);
+    }
+
+    [TestMethod]
+    public async Task MagpieSharesBunAndPreservesInFlightStreamAndPreviousVersion()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null)
+            Assert.Inconclusive("Install Bun or set ROUTER2API_MAGPIE_BUN to run the Bun integration test.");
+        await using var fixture = new Fixture();
+        using var first = MagpieZip("alpha");
+        using var second = MagpieZip("beta");
+        await fixture.Service.UploadAsync(first, CancellationToken.None);
+        await fixture.Service.UploadAsync(second, CancellationToken.None);
+        await fixture.Catalog.ReloadAsync(null);
+        var subscription = fixture.Catalog.Get("magpie-alpha")!;
+        subscription.HasMainPage.Should().BeTrue();
+        subscription.MainPageTitle.Should().Be("Demo alpha");
+        subscription.MainPageVersion.Should().Be("1.0.0");
+        fixture.Platforms.Get("alpha")!.DisplayName.Should().Be("Demo alpha");
+        var alpha = fixture.Platforms.Get("alpha")!.Terminal;
+        var beta = fixture.Platforms.Get("beta")!.Terminal;
+        var models = await alpha.GetModelsAsync(new(), CancellationToken.None);
+        var other = await beta.GetModelsAsync(new(), CancellationToken.None);
+        models.Single().DisplayName.Should().Be(other.Single().DisplayName);
+        models.Single().IsFree.Should().BeTrue();
+        const string plugin = "magpie-alpha";
+        var apiKey = Guid.NewGuid().ToString("N");
+        await fixture.Catalog.MagpieLoginAsync(plugin, new("apiKey", "alpha", Key: apiKey), CancellationToken.None);
+        var account = fixture.Linked.Single();
+        account.Label.Should().Be("API Key ····" + apiKey[^4..]);
+        MagpieAccounts.Summary((MagpieCredential)account.Credential).Values.Should().NotContain(apiKey);
+        var usage = await fixture.Catalog.MagpieUsageAsync(plugin, "alpha", account.Id, CancellationToken.None);
+        usage["plan"]!.GetValue<string>().Should().Be("Free plan");
+        usage["windows"]!.AsArray().Single()!["display"]!.GetValue<string>().Should().Be("0.05 / 500");
+        Func<Task> missingUsage = () => fixture.Catalog.MagpieUsageAsync(plugin, "alpha", "missing", CancellationToken.None);
+        await missingUsage.Should().ThrowAsync<InvalidOperationException>();
+        (await alpha.ValidateCredentialAsync(account.Credential, CancellationToken.None)).Success.Should().BeTrue();
+        (await beta.ValidateCredentialAsync(account.Credential, CancellationToken.None)).Success.Should().BeFalse();
+        var login = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync("magpie-beta",
+            new("authorize", "beta", Method: 1), CancellationToken.None));
+        await fixture.Catalog.MagpieLoginAsync("magpie-beta", new("callback", "beta", Method: 1,
+            Generation: login.GetProperty("generation").GetString(), Session: login.GetProperty("session").GetString()), CancellationToken.None);
+        (await beta.ValidateCredentialAsync(fixture.Linked.Single(a => a.Platform == "beta").Credential, CancellationToken.None))
+            .Success.Should().BeTrue();
+        await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
+        var request = new AdapterRequest { Model = "model", OriginalBody = JsonSerializer.SerializeToElement(new { model = "alias" }) };
+        var context = new PluginAttemptContext
+        {
+            Account = account, PlatformName = "alpha", PluginKey = plugin, HttpClient = http,
+            Request = request, CancellationToken = CancellationToken.None
+        };
+        var normal = await alpha.InvokeAsync(context);
+        Encoding.UTF8.GetString(normal.Response.RawContent!).Should().Be("model");
+        Func<Task> unknown = () => fixture.Catalog.SetMagpieOptionAsync(plugin, new("alpha", "unknown", true), CancellationToken.None);
+        await unknown.Should().ThrowAsync<ArgumentException>();
+        await fixture.Catalog.SetMagpieOptionAsync(plugin, new("alpha", "free", true), CancellationToken.None);
+        var changed = await alpha.InvokeAsync(context);
+        Encoding.UTF8.GetString(changed.Response.RawContent!).Should().Be("free");
+        http.UsedDirect.Should().BeTrue();
+        using var broken = MagpieZip("alpha", broken: true);
+        Func<Task> update = () => fixture.Service.UploadAsync(broken, CancellationToken.None);
+        await update.Should().ThrowAsync<InvalidOperationException>();
+        fixture.Platforms.Get("alpha")!.Terminal.Should().BeSameAs(alpha);
+        request.Stream = true;
+        request.OriginalBody = JsonSerializer.SerializeToElement(new { model = "alias", stream = true });
+        var stream = (await alpha.InvokeAsync(context)).Response;
+        await using (stream.Lifetime!)
+        {
+            (await fixture.Catalog.SetEnabledAsync("magpie-beta", false))!.State.Should().Be("Disabled");
+            fixture.Catalog.Get("magpie-beta")!.HasMainPage.Should().BeFalse();
+            fixture.Platforms.Get("beta").Should().BeNull();
+            var body = new StringBuilder();
+            await foreach (var chunk in stream.RawStream!) body.Append(Encoding.UTF8.GetString(chunk.Span));
+            body.ToString().Should().Be("data: [DONE]\n\n");
+        }
+        (await fixture.Catalog.SetEnabledAsync("magpie-beta", true))!.State.Should().Be("Active");
+        fixture.Catalog.Get("magpie-beta")!.HasMainPage.Should().BeTrue();
+        var settings = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(plugin, new("methods"), CancellationToken.None));
+        settings[0].GetProperty("options")[0].GetProperty("value").GetBoolean().Should().BeTrue();
+        request.Stream = false;
+        request.OriginalBody = JsonSerializer.SerializeToElement(new { model = "alias" });
+        var restored = await fixture.Platforms.Get("alpha")!.Terminal.InvokeAsync(context);
+        Encoding.UTF8.GetString(restored.Response.RawContent!).Should().Be("free");
+        (await fixture.Catalog.RemovePackageAsync(plugin, CancellationToken.None)).Should().BeTrue();
+        fixture.Platforms.Get("alpha").Should().BeNull();
+    }
+
+    [TestMethod]
+    public async Task MagpiePlusLoadsAsExternalDashboardWithoutStartingModule()
+    {
+        await using var fixture = new Fixture();
+        using var zip = Zip(new()
+        {
+            ["package.json"] = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name = "magpie-workbuddy-plus", version = "0.8.62", main = "./index.mjs",
+                keywords = new List<string> { "magpie", "opencode", "opencode-plugin", "workbuddy", "tools" },
+                magpie = new { page = new { file = "page/index.html", title = "WorkBuddy Plus" }, compactInstalledRow = true }
+            }),
+            ["page/index.html"] = "<script src='bootstrap.js'></script>"u8.ToArray(),
+            ["index.mjs"] = "throw new Error('unexpected module execution')"u8.ToArray()
+        });
+        var installed = await fixture.Service.UploadAsync(zip, CancellationToken.None);
+        installed.Runtime.Should().Be("magpie-page");
+        installed.State.Should().Be("Active");
+        File.Exists(Path.Combine(fixture.Root, installed.PluginKey, "index.mjs")).Should().BeFalse();
+        await fixture.Catalog.ReloadAsync(null);
+        var page = fixture.Catalog.GetMagpiePage(installed.PluginKey)!;
+        page.PageOnly.Should().BeTrue();
+        page.ExternalTitle.Should().Be("WorkBuddy Plus");
+        page.Files.Should().BeEmpty();
+        fixture.Platforms.All.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task MagpieDisposalWaitsForBunToExit()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun to run the integration test.");
+        await using var fixture = new Fixture();
+        using var zip = MagpieZip("shutdown");
+        await fixture.Service.UploadAsync(zip, CancellationToken.None);
+        var terminal = fixture.Platforms.Get("shutdown")!.Terminal;
+        var models = await terminal.GetModelsAsync(new(), CancellationToken.None);
+        using var bun = System.Diagnostics.Process.GetProcessById(int.Parse(models.Single().DisplayName, System.Globalization.CultureInfo.InvariantCulture));
+        bun.HasExited.Should().BeFalse();
+        await Task.WhenAll(fixture.Catalog.DisposeAsync().AsTask(), fixture.Catalog.DisposeAsync().AsTask());
+        bun.HasExited.Should().BeTrue();
+        Func<Task> reload = () => fixture.Catalog.ReloadAsync(null);
+        await reload.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    [TestMethod]
+    public async Task MagpieGitHubBackendPluginRunsModuleAndPublishesPage()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun to run the Magpie integration test.");
+        await using var fixture = new Fixture();
+        using var handler = new MagpieRegistry();
+        var factory = new Mock<IHttpClientFactory>();
+        factory.Setup(c => c.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        using var service = new PluginReleaseService(factory.Object, fixture.Catalog);
+        var token = CancellationToken.None;
+        var spec = new MagpieSelection("github", "jichie/magpie-workbuddy-tasks");
+        var preview = await service.ResolveMagpieAsync(spec, token);
+        preview.Kind.Should().Be("provider");
+        preview.Unsupported.Should().BeNull();
+        preview.Name.Should().Be("WorkBuddy 任务");
+        preview.PageOnly.Should().BeFalse();
+        var installed = await service.InstallMagpieAsync(spec with { Version = preview.Version, Revision = preview.Revision }, token);
+        installed.Runtime.Should().Be("magpie");
+        installed.State.Should().Be("Active");
+        installed.HasRealPage.Should().BeTrue();
+        installed.HasDashboard.Should().BeTrue();
+        installed.RequiresBackend.Should().BeTrue();
+        installed.PageOnly.Should().BeFalse();
+        var root = Path.Combine(fixture.Root, installed.PluginKey);
+        File.Exists(Path.Combine(root, "page", "app.js")).Should().BeTrue();
+        File.Exists(Path.Combine(root, "index.mjs")).Should().BeTrue();
+        File.Exists(Path.Combine(root, "daemon.mjs")).Should().BeTrue();
+        var host = fixture.Catalog.ActiveMagpieHost!;
+        host.LoadedPackages[installed.PluginKey].Tools.Select(tool => tool!["name"]!.ToString())
+            .Should().Contain("workbuddy_tasks_status");
+        (await host.CallToolAsync(installed.PluginKey, "workbuddy_tasks_status", new(), 5000, null, token))!["text"]!
+            .ToString().Should().Contain("\"backend\":\"running\"");
+        await fixture.Catalog.ReloadAsync(null);
+        var page = fixture.Catalog.GetMagpiePage(installed.PluginKey)!;
+        page.Html.Should().Contain("Dashboard");
+        page.PageOnly.Should().BeFalse();
+        page.HasRealPage.Should().BeTrue();
+        page.HasDashboard.Should().BeTrue();
+        page.RequiresBackend.Should().BeTrue();
+        page.DefaultPort.Should().Be(4390);
+        page.Files.Should().ContainKey("app.js");
+        fixture.Platforms.All.Should().BeEmpty();
+        fixture.Linked.Should().BeEmpty();
+    }
+
+    [TestMethod]
+    public async Task MagpieGitHubPreviewPinsCommitAndLoadsThirdPartyPage()
+    {
+        await using var fixture = new Fixture();
+        var factory = new Mock<IHttpClientFactory>();
+        using var handler = new MagpieRegistry();
+        factory.Setup(c => c.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        using var service = new PluginReleaseService(factory.Object, fixture.Catalog);
+        var token = CancellationToken.None;
+        var spec = new MagpieSelection("github", "https://github.com/team/overview.git");
+        var release = await service.ResolveMagpieAsync(spec, token);
+        release.Package.Should().Be("@team/overview");
+        Func<Task> stale = () => service.InstallMagpieAsync(spec with { Version = release.Version, Revision = "stale" }, token);
+        await stale.Should().ThrowAsync<InvalidOperationException>();
+        var installed = await service.InstallMagpieAsync(spec with { Version = release.Version, Revision = release.Revision }, token);
+        fixture.Catalog.GetMagpiePage(installed.PluginKey)!.Html.Should().Contain("Overview");
+        (await service.SourcesAsync(token)).Installations[installed.PluginKey].Spec.Should().Be("team/overview");
+    }
+
+    [TestMethod]
+    public async Task MagpieSourcesPersistAndRequireConfirmationBeforeChangingOrigin()
+    {
+        await using var fixture = new Fixture();
+        var factory = new Mock<IHttpClientFactory>();
+        using var handler = new MagpieRegistry { Archive = MagpieTar("package/index.mjs"), BadHash = false };
+        factory.Setup(c => c.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(handler, false));
+        using var service = new PluginReleaseService(factory.Object, fixture.Catalog);
+        var token = CancellationToken.None;
+        var source = await service.AddSourceAsync(new("测试市场", "https://example.org/registry.json"), token);
+        using var reopened = new PluginReleaseService(factory.Object, fixture.Catalog);
+        (await reopened.SourcesAsync(token)).Sources.Should().Contain(source);
+        Func<Task> invalid = () => service.AddSourceAsync(new("invalid", "http://localhost/registry.json"), token);
+        await invalid.Should().ThrowAsync<ArgumentException>();
+        invalid = () => service.ResolveMagpieAsync(new("npm", "../bad"), token);
+        await invalid.Should().ThrowAsync<ArgumentException>();
+        var pkg = await service.ResolveMagpieAsync(new("npm", "@magpie-community/alpha@1.0.0"), token);
+        pkg.Revision.Should().Be(handler.Integrity);
+        if (MagpieBun.Status(null).ResolvedPath is not null)
+        {
+            var request = new MagpieSelection("npm", pkg.Package, pkg.Version, pkg.Revision);
+            await service.InstallMagpieAsync(request, token);
+            Func<Task> replace = () => service.InstallMagpieAsync(request with { Source = source.Id }, token);
+            await replace.Should().ThrowAsync<InvalidOperationException>().WithMessage("*来源不同*");
+            await service.InstallMagpieAsync(request with { Source = source.Id, Replace = true }, token);
+            (await reopened.SourcesAsync(token)).Installations[pkg.Id].Source.Should().Be(source.Id);
+        }
+        await service.RemoveSourceAsync(source.Id, token);
+        (await reopened.SourcesAsync(token)).Sources.Should().NotContain(source);
+        invalid = () => service.MagpieMarketAsync(source.Id, token);
+        await invalid.Should().ThrowAsync<ArgumentException>();
+    }
+
+    private static MemoryStream MagpieZip(string id, bool broken = false, bool single = false)
+    {
+        var stream = new MemoryStream();
+        using (var zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using (var manifest = zip.CreateEntry("package.json").Open())
+                JsonSerializer.Serialize(manifest, new { name = "@magpie-community/" + id, version = "1.0.0", main = "./index.mjs" });
+            using var module = new StreamWriter(zip.CreateEntry("index.mjs").Open());
+            module.Write(broken ? "throw new Error('broken')" : $$"""
+                export const Plugin = async ({ magpie }) => ({
+                  config: async cfg => {
+                    cfg.provider['{{id}}'] = { name: 'Demo {{id}}', api: 'https://test.invalid/v1',
+                      npm: '@ai-sdk/openai-compatible', models: { model: {name: String(process.pid)} } }
+                  },
+                  provider: {
+                    id: '{{id}}',
+                    models: async provider => ({ ...provider.models, model: { ...provider.models.model, free: true } })
+                  },
+                  auth: { provider: '{{id}}', single: {{JsonSerializer.Serialize(single)}}, methods: [
+                    {type:'api', label:'Key'},
+                    {type:'oauth', label:'Test', authorize: async () => ({
+                      method: 'code', callback: async code => ({type:'success', access:crypto.randomUUID(), refresh:crypto.randomUUID(),
+                        ...JSON.parse(code || '{}') })
+                    })},
+                    {type:'api', label:'With identity', authorize: async inputs => ({type:'success', ...JSON.parse(inputs.identity)})}
+                  ],
+                    same: (a, b) => a.uid && b.uid ? a.uid === b.uid && a.enterpriseId === b.enterpriseId : undefined,
+                    refresh: async () => ({ access: crypto.randomUUID(), expires: Date.now() + 3600000, renewed: true }),
+                    usage: async () => ({ plan: 'Free plan', windows: [{
+                      name: 'Credits', used: 0.01, display: '0.05 / 500', amount: 0.05, limit: 500, unit: 'credits',
+                      resetsAt: '2099-01-01T00:00:00Z'
+                    }] }),
+                    options: [{ key: 'free', label: 'Free only' }],
+                    loader: async getAuth => ({ fetch: async (url, init) => {
+                      const data = JSON.parse(typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body))
+                      const auth = await getAuth()
+                      if (!url.endsWith('/v1/chat/completions')) throw new Error('bad request')
+                      if (auth.type === 'oauth') return new Response(auth.enterpriseId)
+                      if (!auth.key) throw new Error('missing key')
+                      if (data.stream) return new Response('data: [DONE]\n\n', {headers:{'content-type':'text/event-stream'} })
+                      return new Response(magpie.option('{{id}}', 'free') ? 'free' : data.model)
+                    } })
+                  }
+                })
+                """);
+        }
+        stream.Position = 0;
+        return stream;
+    }
+
     [TestMethod]
     [DataRow("")]
     [DataRow("different-zip-folder/")]
@@ -447,15 +1789,33 @@ public sealed class PluginUploadTests
         public string Root { get; } = Path.Combine(AppContext.BaseDirectory, "test-data", "upload-" + Guid.NewGuid().ToString("N"));
         public PluginCatalog Catalog { get; }
         public PluginReleaseService Service { get; }
+        public PlatformRegistry Platforms { get; } = new();
+        public List<Account> Linked { get; } = [];
 
-        public Fixture()
+        public Fixture(IAccountService? accounts = null)
         {
             var hosts = new Mock<IPluginHostFactory>();
             hosts.Setup(host => host.Create(It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>()))
-                .Returns((string key, IReadOnlyList<string> _) => PluginTestHost.Create(key));
-            Catalog = new PluginCatalog(new PlatformRegistry(), Mock.Of<IModelCatalog>(), hosts.Object,
+                .Returns((string key, IReadOnlyList<string> _) =>
+                {
+                    var host = PluginTestHost.Create(key);
+                    Mock.Get(host.Services.Accounts).Setup(a => a.GetAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                        .ReturnsAsync((string id, CancellationToken _) => Linked.SingleOrDefault(a => a.PluginKey == key && a.Id == id));
+                    Mock.Get(host.Services.Accounts).Setup(a => a.ListAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                        .ReturnsAsync((string? platform, CancellationToken _) => Linked.Where(a => a.PluginKey == key && a.Platform == platform).ToArray());
+                    Mock.Get(host.Services.Accounts).Setup(a => a.PatchAsync(It.IsAny<Account>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<CancellationToken>()))
+                        .ReturnsAsync((Account a, IReadOnlyList<string> fields, CancellationToken _) =>
+                        {
+                            if (fields.Contains("credential")) a.CredentialVersion++;
+                            return a;
+                        });
+                    Mock.Get(host.Services.Accounts).Setup(a => a.SaveAsync(It.IsAny<Account>(), It.IsAny<CancellationToken>()))
+                        .Returns((Account a, CancellationToken _) => { a.CredentialVersion = 1; Linked.Add(a); return Task.FromResult(a); });
+                    return host;
+                });
+            Catalog = new PluginCatalog(Platforms, Mock.Of<IModelCatalog>(), hosts.Object,
                 new PluginPolicyRegistry(), null!, null!, Mock.Of<IPluginLogSink>(), NullLogger<PluginCatalog>.Instance,
-                Options.Create(new PluginExecutionOptions()));
+                Options.Create(new PluginExecutionOptions()), null, accounts);
             typeof(PluginCatalog).GetField("_pluginRoot", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(Catalog, Root);
             Service = new PluginReleaseService(Mock.Of<IHttpClientFactory>(), Catalog);
         }

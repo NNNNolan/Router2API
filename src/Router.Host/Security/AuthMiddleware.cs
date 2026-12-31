@@ -92,7 +92,9 @@ public sealed class DownstreamApiKeyMiddleware(
 {
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!context.Request.Path.StartsWithSegments("/v1")
+        var isDownstream = context.Request.Path.StartsWithSegments("/v1")
+            || context.Request.Path.StartsWithSegments("/mcp");
+        if (!isDownstream
             || !options.CurrentValue.ApiKey.Enabled)
         {
             await next(context);

@@ -2,18 +2,44 @@
 import { computed, h, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { useMessage, NAlert, NButton, NCard, NCheckbox, NDataTable, NEmpty, NIcon, NInput, NModal, NPopconfirm, NPopover, NSelect, NSpin, NTabPane, NTabs, NTag } from 'naive-ui'
-import { EllipsisHorizontalOutline } from '@vicons/ionicons5'
+import { EllipsisHorizontalOutline, ReorderTwoOutline } from '@vicons/ionicons5'
+import MagpieLogin from './MagpieLogin.vue'
+import MagpieMarket from './MagpieMarket.vue'
+import MagpieUpdates from './MagpieUpdates.vue'
+import { dashboardKey, monitorLabel, monitorLogs, useDashboardMappings } from './useDashboardMappings'
+import { pluginEntryLink } from '@/services/magpiePlugins'
 import type { DataTableColumns } from 'naive-ui'
 import { api, type PluginDescriptor, type PluginReleaseIndex, type PluginReleaseSummary, type PluginReloadResult, type PluginTask } from '@/services/api'
 
 const message = useMessage()
 const queryClient = useQueryClient()
 const tab = ref('installed')
+const loginPlugin = ref<string | null>(null)
 const pluginsQuery = useQuery({ queryKey: ['plugins'], queryFn: api.plugins })
+const pluginOrderQuery = useQuery({ queryKey: ['plugin-order'], queryFn: api.pluginOrder, retry: false })
 const repositoriesQuery = useQuery({ queryKey: ['plugin-repositories'], queryFn: api.pluginRepositories })
 const installationsQuery = useQuery({ queryKey: ['plugin-installations'], queryFn: api.pluginInstallations })
 const updatesQuery = useQuery({ queryKey: ['plugin-updates'], queryFn: api.pluginUpdates, enabled: computed(() => tab.value === 'updates'), staleTime: 300_000 })
-const plugins = computed(() => pluginsQuery.data.value ?? [])
+const pluginOrder = computed(() => pluginOrderQuery.data.value?.keys ?? [])
+const plugins = computed(() => {
+  const list = pluginsQuery.data.value ?? []
+  if (!pluginOrder.value.length) return list
+  const ranks = new Map(pluginOrder.value.map((key, index) => [key, index]))
+  return [...list].sort((left, right) => {
+    const leftRank = ranks.get(left.pluginKey)
+    const rightRank = ranks.get(right.pluginKey)
+    if (leftRank === undefined && rightRank === undefined) return 0
+    if (leftRank === undefined) return 1
+    if (rightRank === undefined) return -1
+    return leftRank - rightRank
+  })
+})
+const dashboards = useDashboardMappings(computed(() => tab.value === 'installed' &&
+  plugins.value.some(p => p.hasDashboard && p.state === 'Active')))
+const panels = computed(() => Object.fromEntries((dashboards.data.value ?? []).map(row => [row.pluginKey, row])))
+const magpieSources = useQuery({ queryKey: ['magpie-sources'], queryFn: api.magpieSources,
+  enabled: computed(() => tab.value === 'magpie' || tab.value === 'magpie-updates' ||
+    plugins.value.some(p => p.runtime === 'magpie' || p.runtime === 'magpie-page')), retry: false })
 const installations = computed(() => installationsQuery.data.value ?? [])
 const updates = computed(() => updatesQuery.data.value ?? [])
 const repositoryOptions = computed(() => (repositoriesQuery.data.value ?? []).map(item => ({ label: `${item.owner}/${item.repo}`, value: `${item.owner}/${item.repo}` })))
@@ -44,6 +70,9 @@ const uploadError = ref('')
 const togglingKey = ref<string | null>(null)
 const deletingKey = ref<string | null>(null)
 const modalError = ref('')
+const draggingKey = ref<string | null>(null)
+const savingOrder = ref(false)
+let orderBeforeDrag: string[] | null = null
 let releaseRequest = 0
 let indexRequest = 0
 
@@ -105,12 +134,59 @@ function setSelected(id: string, checked: boolean, target: 'install' | 'update')
 }
 function installedSource(id: string) { return installations.value.find(item => item.pluginId === id) }
 function updateFor(id: string) { return updates.value.find(item => item.installed.pluginId === id) }
+function pluginStatus(plugin: PluginDescriptor) {
+  if (plugin.state === 'Active') return plugin.runtime === 'magpie-page' ? '页面已加载' : '运行中'
+  if (plugin.state === 'Disabled') return '已禁用'
+  return plugin.state === 'Draining' ? '正在停止' : '加载失败'
+}
 async function refreshLocal() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['plugins'] }),
+    queryClient.invalidateQueries({ queryKey: ['platforms'] }),
+    queryClient.invalidateQueries({ queryKey: ['magpie-sources'] }),
+    queryClient.invalidateQueries({ queryKey: dashboardKey }),
     queryClient.invalidateQueries({ queryKey: ['plugin-installations'] }),
     queryClient.invalidateQueries({ queryKey: ['plugin-updates'] }),
   ])
+}
+function reorderPlugin(sourceKey: string, targetKey: string) {
+  const keys = plugins.value.map(plugin => plugin.pluginKey)
+  const from = keys.indexOf(sourceKey)
+  const target = keys.indexOf(targetKey)
+  if (from < 0 || target < 0 || from === target) return false
+  keys.splice(from, 1)
+  keys.splice(target, 0, sourceKey)
+  queryClient.setQueryData(['plugin-order'], { keys })
+  return true
+}
+function startDrag(event: DragEvent, pluginKey: string) {
+  if (savingOrder.value) { event.preventDefault(); return }
+  draggingKey.value = pluginKey
+  orderBeforeDrag = plugins.value.map(plugin => plugin.pluginKey)
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', pluginKey)
+  }
+}
+function dragOverPlugin(pluginKey: string) {
+  if (!draggingKey.value || draggingKey.value === pluginKey) return
+  reorderPlugin(draggingKey.value, pluginKey)
+}
+async function finishDrag() {
+  if (!draggingKey.value) return
+  draggingKey.value = null
+  const previous = orderBeforeDrag
+  orderBeforeDrag = null
+  if (!previous) return
+  const next = plugins.value.map(plugin => plugin.pluginKey)
+  if (previous.length === next.length && previous.every((key, index) => key === next[index])) return
+  savingOrder.value = true
+  try {
+    await api.savePluginOrder(next)
+  } catch (error) {
+    queryClient.setQueryData(['plugin-order'], { keys: previous })
+    message.error(error instanceof Error ? error.message : '保存插件排序失败')
+  } finally { savingOrder.value = false }
 }
 async function reload(pluginKey?: string) {
   reloading.value = true
@@ -216,7 +292,7 @@ function openSubscribe() {
 <template>
   <div class="plugin-manager">
     <div class="plugin-manager-head"><div class="plugin-manager-headline">
-      <div><h2>插件管理</h2><p>安装、更新和管理插件。<span v-if="pluginsQuery.isSuccess.value">当前已安装 {{ plugins.length }} 个。</span></p></div>
+      <div><h2>插件管理</h2><p>安装、更新和管理插件。拖动卡片可调整顺序。<span v-if="pluginsQuery.isSuccess.value">当前已安装 {{ plugins.length }} 个。</span></p></div>
       <div class="plugin-manager-actions"><NButton secondary :loading="reloading" :disabled="uploading" @click="reload()">重新加载</NButton><NButton secondary :disabled="uploading" @click="uploadError = ''; uploadModalOpen = true">上传插件 ZIP</NButton><NButton type="primary" @click="openSubscribe">添加订阅仓库</NButton></div>
     </div></div>
     <NAlert v-if="reloadResults" :type="reloadResults.some(item => item.outcome === 'failed') ? 'warning' : 'info'" title="本次重载结果" closable @close="reloadResults = null">
@@ -227,17 +303,51 @@ function openSubscribe() {
       <NTabPane name="installed" tab="已安装插件">
         <NSpin v-if="pluginsQuery.isPending.value" class="center-spin" />
         <NAlert v-else-if="pluginsQuery.isError.value" type="error">插件列表加载失败，请刷新重试。</NAlert>
-        <NEmpty v-else-if="!plugins.length" description="尚未安装插件，可上传 ZIP 或从 GitHub 仓库选择安装" class="plugin-manager-empty" />
-        <TransitionGroup v-else tag="div" name="plugin-list" class="plugin-card-grid"><NCard v-for="plugin in plugins" :key="plugin.pluginKey" class="plugin-card" :bordered="false">
-          <div class="plugin-card-head"><div class="plugin-card-symbol">{{ plugin.runtime === 'jint' ? 'JS' : 'C#' }}</div><NTag :type="plugin.state === 'Active' ? 'success' : plugin.state === 'Failed' ? 'error' : 'default'" round>{{ plugin.state === 'Active' ? '运行中' : plugin.state === 'Disabled' ? '已禁用' : plugin.state === 'Draining' ? '正在停止' : '加载失败' }}</NTag></div>
+        <NEmpty v-else-if="!plugins.length" description="尚未安装插件，可从 Magpie 市场、GitHub 仓库或本地 ZIP 安装" class="plugin-manager-empty">
+          <template #extra><NButton secondary @click="tab = 'magpie'">浏览 Magpie 市场</NButton></template>
+        </NEmpty>
+        <TransitionGroup v-else tag="div" name="plugin-list" class="plugin-card-grid" @dragover.prevent @drop.prevent="finishDrag"><div v-for="plugin in plugins" :key="plugin.pluginKey" class="plugin-card-slot" :class="{ 'is-dragging': draggingKey === plugin.pluginKey }" :data-plugin-key="plugin.pluginKey" @dragover.prevent="dragOverPlugin(plugin.pluginKey)" @drop.prevent="finishDrag"><NCard class="plugin-card" :bordered="false">
+          <div class="plugin-card-head">
+            <div class="plugin-card-head-main">
+              <span class="plugin-card-drag-handle" :class="{ 'is-disabled': savingOrder }" draggable="true" title="拖动排序" :aria-label="`拖动 ${plugin.name} 调整顺序`" @dragstart="startDrag($event, plugin.pluginKey)" @dragend="finishDrag"><NIcon :component="ReorderTwoOutline" /></span>
+              <NTag v-if="plugin.runtime === 'magpie-page'" :bordered="false">Magpie 页面</NTag>
+              <NTag v-else-if="plugin.runtime === 'magpie' && (plugin.hasRealPage || plugin.hasDashboard || plugin.requiresBackend)" :bordered="false">Magpie 插件</NTag>
+              <NTag v-else-if="plugin.runtime === 'magpie'" :bordered="false">Magpie 订阅</NTag>
+              <div v-else class="plugin-card-symbol">{{ plugin.runtime === 'jint' ? 'JS' : 'C#' }}</div>
+            </div>
+            <NTag :type="plugin.state === 'Active' ? 'success' : plugin.state === 'Failed' ? 'error' : 'default'" round>{{ pluginStatus(plugin) }}</NTag>
+          </div>
           <h3>{{ plugin.name }}</h3><p class="plugin-card-description">{{ plugin.description || installedSource(plugin.pluginKey)?.description || '此插件尚未提供描述。' }}</p>
           <div class="plugin-card-meta"><span>{{ plugin.pluginKey }}</span><span>v{{ plugin.version }}</span><NButton size="tiny" text :disabled="reloading || uploading" @click="reload(plugin.pluginKey)">重载此插件</NButton></div>
           <div v-if="installedSource(plugin.pluginKey)" class="plugin-card-source">来源：{{ installedSource(plugin.pluginKey)?.owner }}/{{ installedSource(plugin.pluginKey)?.repo }} · {{ installedSource(plugin.pluginKey)?.tag }}</div>
-          <RouterLink v-if="plugin.state === 'Active'" class="dashboard-link" :to="{ name: 'accounts', query: { plugin: plugin.pluginKey } }">配置账号</RouterLink>
+          <div v-else-if="magpieSources.data.value?.installations[plugin.pluginKey]" class="plugin-card-source">来源：{{ magpieSources.data.value.installations[plugin.pluginKey].name }} · {{ magpieSources.data.value.installations[plugin.pluginKey].spec }}</div>
+          <div v-if="plugin.state === 'Active' && plugin.hasDashboard && dashboards.isError.value" class="plugin-card-source">
+            看板状态读取失败 <NButton text type="primary" @click="dashboards.refetch()">重试</NButton>
+          </div>
+          <div v-else-if="plugin.state === 'Active' && panels[plugin.pluginKey]" class="plugin-card-source">
+            {{ monitorLabel(panels[plugin.pluginKey]) }}
+          </div>
+          <div v-if="plugin.state === 'Active'" class="plugin-card-buttons">
+            <NButton v-if="plugin.runtime === 'magpie' && plugin.hasProviders" text type="primary" @click="loginPlugin = plugin.pluginKey">账号与设置</NButton>
+            <RouterLink v-if="plugin.runtime === 'magpie' || plugin.runtime === 'magpie-page'" class="dashboard-link" :to="pluginEntryLink(plugin).to">{{ pluginEntryLink(plugin).label }}</RouterLink>
+            <RouterLink v-else class="dashboard-link" :to="{ name: 'accounts', query: { plugin: plugin.pluginKey } }">配置账号</RouterLink>
+            <RouterLink v-if="panels[plugin.pluginKey]" class="dashboard-link" to="/settings/dashboards">看板转发</RouterLink>
+            <RouterLink v-if="panels[plugin.pluginKey]?.monitoring" class="dashboard-link" :to="monitorLogs(plugin.pluginKey)">监测日志</RouterLink>
+          </div>
           <div class="plugin-card-footer"><NButton v-if="plugin.tasks.length" text type="primary" @click="openTasks(plugin)">定时任务 · {{ plugin.tasks.length }}</NButton><span v-else class="plugin-card-muted">无定时任务</span>
             <div class="plugin-card-buttons"><NButton v-if="updateFor(plugin.pluginKey)" size="small" text type="primary" @click="tab = 'updates'">有更新</NButton><NButton size="small" secondary :type="plugin.state === 'Active' ? 'default' : 'primary'" :loading="togglingKey === plugin.pluginKey" :disabled="plugin.state === 'Draining' || Boolean(deletingKey)" @click="togglePlugin(plugin)">{{ plugin.state === 'Active' ? '禁用' : '启用' }}</NButton><NPopover trigger="click" placement="bottom-end" :show-arrow="false"><template #trigger><NButton size="small" quaternary :aria-label="`${plugin.name} 更多操作`" :loading="deletingKey === plugin.pluginKey" :disabled="plugin.state === 'Draining' || Boolean(togglingKey) || Boolean(deletingKey)"><template #icon><NIcon :component="EllipsisHorizontalOutline" /></template></NButton></template><NPopconfirm @positive-click="deletePlugin(plugin.pluginKey)"><template #trigger><NButton text type="error" :disabled="plugin.state === 'Draining' || Boolean(togglingKey) || Boolean(deletingKey)">删除插件</NButton></template>确定删除 {{ plugin.name }} 的插件文件？</NPopconfirm></NPopover></div>
           </div>
-        </NCard></TransitionGroup>
+        </NCard></div></TransitionGroup>
+      </NTabPane>
+      <NTabPane name="magpie" tab="Magpie 市场">
+        <NAlert v-if="magpieSources.isError.value" type="error">{{ magpieSources.error.value?.message }} <NButton text @click="magpieSources.refetch()">重试</NButton></NAlert>
+        <MagpieMarket v-else-if="tab === 'magpie' && magpieSources.data.value" :catalog="magpieSources.data.value" :plugins="plugins" @login="loginPlugin = $event" @installed="refreshLocal" />
+        <NSpin v-else-if="tab === 'magpie'" class="center-spin" />
+      </NTabPane>
+      <NTabPane name="magpie-updates" tab="Magpie 插件更新">
+        <NAlert v-if="magpieSources.isError.value" type="error">{{ magpieSources.error.value?.message }} <NButton text @click="magpieSources.refetch()">重试</NButton></NAlert>
+        <MagpieUpdates v-else-if="tab === 'magpie-updates' && magpieSources.data.value" :catalog="magpieSources.data.value" :plugins="plugins" @installed="refreshLocal" />
+        <NSpin v-else-if="tab === 'magpie-updates'" class="center-spin" />
       </NTabPane>
       <NTabPane name="updates" tab="插件更新">
         <div class="plugin-update-toolbar"><span>选择要更新的插件，未勾选的插件保持当前版本。</span><div><NButton secondary :loading="updatesQuery.isFetching.value" @click="updatesQuery.refetch()">检查更新</NButton><NButton type="primary" :disabled="!selectedUpdateIds.length" :loading="updating" @click="updateSelected">更新所选 {{ selectedUpdateIds.length }} 个</NButton></div></div>
@@ -251,10 +361,11 @@ function openSubscribe() {
         </NCard></div>
       </NTabPane>
     </NTabs>
+    <MagpieLogin v-if="loginPlugin" :id="loginPlugin" @close="loginPlugin = null" />
     <NModal v-model:show="uploadModalOpen" preset="card" title="上传插件 ZIP" :closable="!uploading" :mask-closable="!uploading" :close-on-esc="!uploading" style="width: min(600px, calc(100vw - 32px))">
       <div class="plugin-subscribe-form">
-        <NAlert type="warning" title="仅上传可信插件">C# / JS 插件可执行代码。相同插件 ID 会完整替换旧包并立即重新加载（已禁用插件也会启用）；加载失败自动恢复旧包。只影响本插件，不重载其他插件。本地覆盖会解除该插件的发行版订阅关联，保留仓库订阅。</NAlert>
-        <p>支持 ZIP 内包含单个插件目录，或 plugin.json / DLL 直接位于 ZIP 根目录；每包一个插件，最大 100 MiB。</p>
+        <NAlert type="warning" title="仅上传可信插件">相同 ID 将覆盖并启用原插件，加载失败自动恢复旧包。覆盖会解除该插件的发行版订阅关联。Magpie 提供方可使用宿主系统权限，更新时会切换共享 Bun 进程。</NAlert>
+        <p>ZIP 根目录或唯一顶层目录应包含 plugin.json、DLL 或 Magpie 插件的 package.json。每包一个插件，最大 100 MiB。</p>
         <label for="plugin-upload-file">插件 ZIP 文件</label>
         <input id="plugin-upload-file" ref="uploadInput" type="file" accept=".zip,application/zip" :disabled="uploading" @change="selectUpload" />
         <NAlert v-if="uploadError" type="error" role="alert">{{ uploadError }}</NAlert>

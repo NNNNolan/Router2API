@@ -89,7 +89,10 @@ public sealed class ModelMappingApiTests
         builder.Services.AddSingleton(Mock.Of<IModelMetadataCatalog>());
         builder.Services.AddSingleton(Mock.Of<ISharedKeyValueStore>());
         var catalog = new Mock<IModelCatalog>();
-        catalog.Setup(value => value.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([new("a/real-a", "real-a"), new("b/real-b", "real-b")]);
+        catalog.Setup(value => value.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([
+            new("a/real-a", "real-a") { PreferredEndpoint = "/v1/chat/completions" },
+            new("b/real-b", "real-b") { PreferredEndpoint = "/v1/messages" }
+        ]);
         builder.Services.AddSingleton(catalog.Object);
         var accounts = new Mock<IAccountService>();
         accounts.Setup(value => value.QueryAsync(It.IsAny<AccountQuery>(), It.IsAny<CancellationToken>()))
@@ -159,6 +162,9 @@ public sealed class ModelMappingApiTests
         async Task<string?[]> ModelIds() => (await client.GetFromJsonAsync<JsonElement>("/v1/models"))
             .GetProperty("data").EnumerateArray().Select(model => model.GetProperty("id").GetString()).ToArray();
         (await ModelIds()).Should().BeEquivalentTo("a/real-a", "b/real-b", "ds4");
+        async Task<JsonElement> Alias() => (await client.GetFromJsonAsync<JsonElement>("/v1/models"))
+            .GetProperty("data").EnumerateArray().Single(model => model.GetProperty("id").GetString() == "ds4");
+        (await Alias()).TryGetProperty("preferredEndpoint", out _).Should().BeFalse();
         saved = saved with { Targets = [saved.Targets[0] with { HideFromModelList = true }, saved.Targets[1]] };
         (await client.PutAsJsonAsync($"/api/admin/model-mappings/{saved.Id}", saved)).EnsureSuccessStatusCode();
         (await client.GetFromJsonAsync<ModelMapping[]>("/api/admin/model-mappings"))![0].Targets[0].HideFromModelList.Should().BeTrue();
@@ -171,6 +177,7 @@ public sealed class ModelMappingApiTests
         {
             (await client.PutAsJsonAsync($"/api/admin/model-mappings/{saved.Id}", inactive)).EnsureSuccessStatusCode();
             (await ModelIds()).Should().Contain("a/real-a");
+            if (inactive.Enabled) (await Alias()).GetProperty("preferredEndpoint").GetString().Should().Be("/v1/messages");
         }
         (await client.PutAsJsonAsync($"/api/admin/model-mappings/{saved.Id}", saved)).EnsureSuccessStatusCode();
         await app.Services.GetRequiredService<RequestLogStore>().WriteAsync(new RequestLog

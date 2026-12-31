@@ -315,11 +315,12 @@ a { color: inherit; text-decoration: none; }
 .table-page .table-footer { flex: none; }
 .table-pagination { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .table-pagination .n-pagination { min-width: 0; max-width: 100%; flex-wrap: wrap; row-gap: 8px; }
-.plugin-page-card { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
-.plugin-page-content { display: flex; flex: 1; min-height: 0; min-width: 0; padding: 0; overflow: hidden; }
+.plugin-page-card { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; overflow: hidden; }
+.plugin-page-content { position: relative; display: flex; flex: 1; width: 100%; min-height: 0; min-width: 0; padding: 0; overflow: hidden; }
 .plugin-page-state { display: grid; flex: 1; min-height: 0; place-items: center; padding: 24px; }
 .plugin-page-error { place-items: stretch; align-content: start; }
-.plugin-frame { display: block; flex: 1; width: 100%; height: 100%; min-height: 0; overflow: auto; border: 0; border-radius: 0; background: var(--background); }
+/* iOS Safari 会覆盖 flex 内 iframe 的 width:100% 且高度不稳，改为相对内容区绝对定位。 */
+.plugin-frame { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: block; width: 1px; min-width: 100%; height: 100%; min-height: 100%; overflow: auto; border: 0; border-radius: 0; background: var(--background); }
 .task-link { display: inline-block; margin-right: 5px; }
 .plugin-table-row { cursor: pointer; }
 .plugin-table-row:focus-visible { outline: 2px solid var(--focus-ring-strong); outline-offset: -2px; }
@@ -332,6 +333,15 @@ a { color: inherit; text-decoration: none; }
 .plugin-manager-actions, .plugin-update-toolbar > div, .plugin-card-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .plugin-manager-tabs { min-width: 0; }
 .plugin-card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.plugin-card-slot { display: flex; min-width: 0; transition: opacity 160ms ease; }
+.plugin-card-slot > .plugin-card { flex: 1; min-width: 0; }
+.plugin-card-slot.is-dragging { opacity: .45; }
+.plugin-card-slot.is-dragging > .plugin-card { border-color: var(--primary); }
+.plugin-card-head-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.plugin-card-drag-handle { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 26px; height: 26px; color: var(--muted); border-radius: 6px; cursor: grab; user-select: none; transition: color 130ms ease, background-color 130ms ease, opacity 130ms ease; }
+.plugin-card-drag-handle:hover { color: var(--primary); background: var(--primary-soft); }
+.plugin-card-drag-handle:active { cursor: grabbing; }
+.plugin-card-drag-handle.is-disabled { opacity: .4; cursor: default; pointer-events: none; }
 .plugin-card { min-width: 0; border: 1px solid var(--border); transition: border-color 160ms ease, box-shadow 160ms ease; }
 .plugin-card-head, .plugin-card-meta, .plugin-card-footer, .plugin-update-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .plugin-card-symbol { display: grid; width: 36px; height: 36px; place-items: center; border-radius: 8px; background: var(--surface-subtle); color: var(--text-secondary); font: 600 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
@@ -344,8 +354,10 @@ a { color: inherit; text-decoration: none; }
 .plugin-update-toolbar { flex-wrap: wrap; margin: 4px 0 16px; color: var(--muted); font-size: 13px; }
 .plugin-update-card .plugin-card-description { min-height: 48px; }
 .plugin-manager-empty { padding: 65px 0; border: 1px dashed var(--border); border-radius: 12px; background: var(--surface); }
-.plugin-subscribe-form { display: grid; gap: 12px; }
+.plugin-subscribe-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.plugin-subscribe-form > * { min-width: 0; }
 .plugin-subscribe-form > label { color: var(--text-secondary); font-size: 12px; font-weight: 650; }
+.plugin-subscribe-form > p { overflow-wrap: anywhere; }
 .plugin-subscribe-row { display: flex; gap: 9px; }
 .plugin-subscribe-row .n-input { min-width: 0; }
 .plugin-choice-list { display: grid; gap: 8px; max-height: 340px; overflow: auto; }
@@ -452,6 +464,7 @@ a { color: inherit; text-decoration: none; }
 .model-card-badges { display: flex; flex-wrap: wrap; gap: 8px 6px; }
 .model-badge { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 8px; overflow: hidden; color: var(--muted); border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--surface-subtle); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .model-badge strong { font-weight: 550; }
+.free-badge { color: var(--success); border-color: currentColor; font-weight: 600; }
 .platform-badge { color: var(--primary-strong); border-color: transparent; background: var(--primary-soft); }
 .model-reasoning-section { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
 .model-reasoning-limit { color: var(--muted); font-size: 11px; white-space: nowrap; }
@@ -500,7 +513,6 @@ a { color: inherit; text-decoration: none; }
   .topbar-actions { gap: 6px; }
   .user-chip span { display: none; }
   .page-content { padding: var(--page-padding); }
-  .plugin-frame { min-width: 0; }
   .table-page, .table-card, .table-data-wrap, .page-content { min-width: 0; }
   .responsive-filter-panel:not(.table-filter-panel) { display: block; }
   .responsive-filter-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 32px; padding: 0; color: var(--text-secondary); background: transparent; border: 0; font: inherit; font-size: 12px; font-weight: 600; text-align: left; cursor: pointer; }

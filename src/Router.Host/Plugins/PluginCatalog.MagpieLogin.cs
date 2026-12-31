@@ -1,0 +1,166 @@
+using System.Text.Json.Nodes;
+using Router.Contracts.Domain;
+using Router.Host.Plugins.Magpie;
+
+namespace Router.Host.Plugins;
+
+internal sealed record MagpieLogin(string Action, string? Provider = null, int Method = 0,
+    Dictionary<string, string>? Inputs = null, string? Key = null, string? Code = null,
+    string? Session = null, string? Generation = null, string? AccountId = null);
+
+internal sealed record MagpieOption(string Provider, string Key, bool Value);
+
+public sealed partial class PluginCatalog
+{
+    internal async Task<bool> SetMagpieOptionAsync(string id, MagpieOption option, CancellationToken token)
+    {
+        await EnterCatalogAsync(token);
+        try
+        {
+            if (_magpie is null || !_magpie.Platforms.TryGetValue(id, out var platforms) || !platforms.Contains(option.Provider))
+                throw new InvalidOperationException("请先启用该平台对应的 Magpie 插件。");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            await _magpie.SetOptionAsync(option.Provider, option.Key, option.Value, timeout.Token);
+            modelCatalog.Invalidate(option.Provider);
+            return option.Value;
+        }
+        catch (PluginHostException) { throw new InvalidOperationException("无法更新 Magpie 提供方设置。"); }
+        finally { _reloadLock.Release(); }
+    }
+
+    internal async Task<JsonObject> MagpieUsageAsync(string id, string provider, string accountId, CancellationToken token)
+    {
+        if (!SafePluginKey(id) || string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(accountId) ||
+            provider.Length > 100 || accountId.Length > 256)
+            throw new ArgumentException("无效的 Magpie 账号参数。");
+        MagpieHost host;
+        RuntimePlugin plugin;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        await EnterCatalogAsync(token);
+        try
+        {
+            if (_magpie is null || !_magpie.Platforms.TryGetValue(id, out var platforms) || !platforms.Contains(provider) ||
+                !_plugins.TryGetValue(id, out var active) || active.Descriptor.State != "Active")
+                throw new InvalidOperationException("请先启用该 Magpie 插件。");
+            var package = active.Package ?? throw new InvalidOperationException("请先启用该 Magpie 插件。");
+            var targetPlatform = package.Platforms.Single(p => p.Name == provider);
+            var account = await targetPlatform.Host.Services.Accounts.GetAsync(accountId, token);
+            if (account is null || account.Platform != provider || account.Credential is not MagpieCredential)
+                throw new InvalidOperationException("账号不存在或不属于该 Magpie 平台。");
+            host = _magpie;
+            plugin = active;
+            if (!plugin.TryEnterEndpoint())
+                throw new InvalidOperationException("插件正在重载，请稍后重试。");
+        }
+        finally { _reloadLock.Release(); }
+        try
+        {
+            return await host.UsageAsync(provider, accountId, timeout.Token) as JsonObject
+                ?? throw new InvalidOperationException("Magpie 未返回积分信息。");
+        }
+        catch (PluginHostException) { throw new InvalidOperationException("无法读取该 Magpie 账号的积分信息。"); }
+        finally { plugin.ExitEndpoint(); }
+    }
+
+    internal async Task<object> MagpieLoginAsync(string id, MagpieLogin request, CancellationToken token)
+    {
+        MagpieHost host;
+        RuntimePlugin plugin;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromMinutes(3));
+        await EnterCatalogAsync(token);
+        try
+        {
+            if (_magpie is null || !_magpie.Platforms.ContainsKey(id) || !_plugins.TryGetValue(id, out var active))
+                throw new InvalidOperationException("请先启用该 Magpie 插件。");
+            host = _magpie;
+            plugin = active;
+            await host.SignIn.WaitAsync(timeout.Token);
+            if (!plugin.TryEnterEndpoint())
+            {
+                host.SignIn.Release();
+                throw new InvalidOperationException("插件正在重载，请重新登录。");
+            }
+        }
+        finally { _reloadLock.Release(); }
+        try
+        {
+            if (request.Action is "apiKey" or "callback") host.Accounts.LoginPlugin = plugin.Package!.PluginKey;
+            return await LoginStepAsync(host, plugin, request, timeout.Token);
+        }
+        catch (PluginHostException) { throw new InvalidOperationException("Magpie 登录失败，请检查登录方式或重新开始授权。"); }
+        finally
+        {
+            host.Accounts.LoginPlugin = null;
+            host.SignIn.Release();
+            plugin.ExitEndpoint();
+        }
+    }
+
+    private async Task<object> LoginStepAsync(MagpieHost host, RuntimePlugin plugin, MagpieLogin request, CancellationToken token)
+    {
+        var package = plugin.Package!;
+        if (request.Action == "methods")
+        {
+            var providers = new JsonArray();
+            foreach (var platform in package.Platforms)
+            {
+                var row = await host.ProviderAsync(platform.Name, false, token);
+                providers.Add(new JsonObject
+                {
+                    ["id"] = platform.Name, ["name"] = row["name"]?.DeepClone(),
+                    ["methods"] = row["methods"]?.DeepClone(), ["options"] = host.OptionsFor(platform.Name, row)
+                });
+            }
+            return providers;
+        }
+        if (request.Action is not ("prompt" or "authorize" or "apiKey" or "callback") || request.Method < 0 ||
+            !package.Platforms.Any(p => p.Name == request.Provider)) throw new ArgumentException("无效的 Magpie 登录操作。");
+        var client = await host.ClientAsync(token);
+        var parameters = new JsonObject
+        {
+            ["provider"] = request.Provider, ["method"] = request.Method,
+            ["inputs"] = System.Text.Json.JsonSerializer.SerializeToNode(request.Inputs ?? [])
+        };
+        if (request.AccountId is { } id && request.Action is "authorize" or "apiKey")
+        {
+            var targetPlatform = package.Platforms.Single(p => p.Name == request.Provider);
+            var account = await targetPlatform.Host.Services.Accounts.GetAsync(id, token);
+            if (account?.Platform != targetPlatform.Name) throw new InvalidOperationException("账号已删除或平台不匹配。");
+            parameters["account"] = MagpieAccounts.Key(targetPlatform.Name, id);
+        }
+        if (request.Action == "callback")
+        {
+            if (request.Generation != host.Generation || string.IsNullOrEmpty(request.Session))
+                throw new InvalidOperationException("插件已重载，请重新登录。");
+            parameters["session"] = request.Session;
+            parameters["code"] = request.Code;
+        }
+        if (request.Action == "apiKey")
+        {
+            var providerInfo = await host.ProviderAsync(request.Provider!, false, token);
+            if (providerInfo["methods"] is not JsonArray methods || request.Method >= methods.Count ||
+                methods[request.Method] is not JsonObject method || method["type"]?.ToString() != "api")
+                throw new ArgumentException("提供方未声明该登录方式。");
+            if (method["keyAsked"]?.GetValue<bool>() != true && method["keyless"]?.GetValue<bool>() != true &&
+                string.IsNullOrWhiteSpace(request.Key)) throw new ArgumentException("请输入 API Key。");
+            parameters["key"] = request.Key;
+        }
+        var result = await client.CallAsync(request.Action, parameters, token);
+        if (request.Action == "prompt") return new { prompt = result?["prompt"] };
+        if (result?["ok"]?.GetValue<bool>() != true) throw new InvalidOperationException("提供方未完成授权，请检查输入后重试。");
+        if (request.Action == "authorize")
+            return new { session = result["session"], generation = host.Generation, url = result["url"],
+                instructions = result["instructions"], method = result["method"] };
+
+        var provider = result["provider"]?.ToString();
+        var target = package.Platforms.SingleOrDefault(p => p.Name == provider);
+        var slot = result["account"]?.ToString();
+        if (target is null || slot is null || !slot.StartsWith(provider + "#", StringComparison.Ordinal))
+            throw new InvalidOperationException("Magpie 返回的账号与平台不匹配。");
+        modelCatalog.Invalidate(target.Name);
+        return new { linked = true, provider, label = result["label"]?.ToString() };
+    }
+}

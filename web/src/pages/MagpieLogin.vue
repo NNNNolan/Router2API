@@ -1,0 +1,132 @@
+<script setup lang="ts">
+import { computed, h, onBeforeUnmount, ref } from 'vue'
+import { useQueryClient } from '@tanstack/vue-query'
+import { NAlert, NButton, NInput, NModal, NSelect, NSwitch, useMessage, type SelectRenderLabel } from 'naive-ui'
+import { api, type MagpieAuthorization, type MagpieOption, type MagpiePrompt, type MagpieProvider } from '@/services/api'
+
+const props = defineProps<{ id: string; initialPlatform?: string; accountId?: string }>()
+const emit = defineEmits<{ close: []; linked: [provider: string] }>()
+const message = useMessage()
+const queries = useQueryClient()
+const controller = new AbortController()
+onBeforeUnmount(() => controller.abort())
+const providers = ref<MagpieProvider[]>([])
+const selected = ref('')
+const index = ref(0)
+const platform = computed(() => providers.value.find(p => p.id === selected.value))
+const methods = computed(() => platform.value?.methods ?? [])
+const method = computed(() => methods.value[index.value])
+const options = computed(() => methods.value.map((m, value) => ({ label: m.labels?.zh || m.label, value })))
+const renderOptionLabel: SelectRenderLabel = option => typeof option.label === 'string'
+  ? h('span', { title: option.label }, option.label)
+  : null
+const inputs = ref<Record<string, string>>({})
+const prompt = ref<MagpiePrompt | null>(null)
+const authorization = ref<MagpieAuthorization | null>(null)
+const answer = ref('')
+const busy = ref(false)
+const error = ref('')
+const needKey = computed(() => method.value?.type === 'api' && !method.value.keyless && !method.value.keyAsked)
+const link = computed(() => {
+  const url = authorization.value?.url
+  return url && /^https?:\/\//i.test(url) ? url : ''
+})
+
+function call<T>(action: string, extra: Record<string, unknown> = {}) {
+  return api.magpieLogin<T>(props.id, { action, provider: selected.value, accountId: props.accountId, method: index.value, inputs: inputs.value, ...extra }, controller.signal)
+}
+async function run(action: () => Promise<void>) {
+  busy.value = true
+  error.value = ''
+  try { await action() }
+  catch (e) { if (!controller.signal.aborted) error.value = e instanceof Error ? e.message : '登录失败' }
+  finally { busy.value = false }
+}
+async function nextPrompt() {
+  prompt.value = (await call<{ prompt: MagpiePrompt | null }>('prompt')).prompt
+  answer.value = ''
+}
+async function setOption(option: MagpieOption, value: boolean) {
+  const confirmation = option.confirms?.zh || option.confirm
+  if (value && confirmation && !window.confirm(confirmation)) return
+  await run(async () => {
+    option.value = await api.setMagpieOption(props.id, selected.value, option.key, value)
+    await queries.invalidateQueries({ queryKey: ['model-plaza'] })
+  })
+}
+function reset(provider: string, methodIndex: number) {
+  selected.value = provider
+  index.value = methodIndex
+  inputs.value = {}
+  answer.value = ''
+  authorization.value = null
+  prompt.value = null
+  if (method.value) return nextPrompt()
+  throw new Error('该平台未提供登录方式')
+}
+async function proceed() {
+  if (prompt.value) {
+    inputs.value[prompt.value.key] = answer.value
+    await nextPrompt()
+    return
+  }
+  type LinkedAccount = { provider: string; label: string }
+  let account: LinkedAccount
+  if (authorization.value) {
+    const { session, generation } = authorization.value
+    account = await call<LinkedAccount>('callback', { session, generation, code: answer.value })
+  } else if (method.value.type === 'oauth') {
+    authorization.value = await call<MagpieAuthorization>('authorize')
+    answer.value = ''
+    return
+  } else {
+    account = await call<LinkedAccount>('apiKey', { key: answer.value })
+  }
+  message.success('已关联账号 ' + account.label)
+  emit('linked', account.provider)
+  await Promise.all([queries.invalidateQueries({ queryKey: ['accounts'] }), queries.invalidateQueries({ queryKey: ['model-plaza'] })])
+  emit('close')
+}
+void run(async () => {
+  providers.value = await call<MagpieProvider[]>('methods')
+  await reset(props.initialPlatform || providers.value[0]?.id || '', 0)
+})
+</script>
+
+<template>
+  <NModal show preset="card" title="Magpie 账号与设置" style="width:min(480px, calc(100vw - 32px))" @update:show="emit('close')">
+    <div class="plugin-subscribe-form">
+      <label>平台</label>
+      <NSelect :value="selected" :disabled="busy || !!accountId" :options="providers.map(p => ({ label: p.name || p.id, value: p.id }))" :render-label="renderOptionLabel" @update:value="value => run(() => reset(value, 0))" />
+      <div v-for="option in platform?.options" :key="option.key" class="provider-option">
+        <div>{{ option.labels?.zh || option.label }}<small>{{ option.descriptions?.zh || option.description }}</small></div>
+        <NSwitch :value="option.value" :disabled="busy" :aria-label="option.labels?.zh || option.label" @update:value="value => setOption(option, value)" />
+      </div>
+      <label>登录方式</label>
+      <NSelect :value="index" :disabled="busy" :options="options" :render-label="renderOptionLabel" @update:value="value => run(() => reset(selected, value))" />
+      <template v-if="prompt">
+        <label>{{ prompt.messages?.zh || prompt.message }}</label>
+        <NSelect v-if="prompt.options" v-model:value="answer" :options="prompt.options" :disabled="busy" :render-label="renderOptionLabel" />
+        <NInput v-else v-model:value="answer" type="password" show-password-on="click" :placeholder="prompt.placeholder" :disabled="busy" />
+      </template>
+      <template v-else-if="authorization">
+        <p>{{ authorization.instructions }}</p>
+        <a v-if="link" :href="link" target="_blank" rel="noopener noreferrer" class="dashboard-link">打开授权页面 ↗</a>
+        <NInput v-if="authorization.method === 'code'" v-model:value="answer" placeholder="输入授权码" :disabled="busy" />
+      </template>
+      <NInput v-else-if="needKey" v-model:value="answer" type="password" :placeholder="method.placeholder || 'API Key'" :disabled="busy" />
+      <NAlert v-if="error" type="error">{{ error }}</NAlert>
+      <div class="modal-actions">
+        <NButton @click="emit('close')">关闭</NButton>
+        <NButton type="primary" :loading="busy" :disabled="!method || (!prompt && needKey && !answer.trim())" @click="run(proceed)">
+          {{ prompt ? '下一步' : authorization ? '完成授权' : '登录' }}
+        </NButton>
+      </div>
+    </div>
+  </NModal>
+</template>
+
+<style scoped>
+.provider-option { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.provider-option small { display: block; margin-top: 4px; color: var(--muted); }
+</style>

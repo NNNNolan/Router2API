@@ -54,7 +54,9 @@ public enum CredentialKind
     /// <summary>表示枚举值 BasicAuth。</summary>
     BasicAuth,
     /// <summary>表示枚举值 Cookie。</summary>
-    Cookie
+    Cookie,
+    /// <summary>由宿主持久化、由 Magpie 提供方解释的完整授权对象。</summary>
+    Magpie
 }
 
 /// <summary>资源的长期事实状态。</summary>
@@ -232,6 +234,14 @@ public sealed record CookieCredential(string Cookie) : Credential(CredentialKind
 /// <summary>表示公开契约类型 CustomCredential。</summary>
 
 public sealed record CustomCredential(IReadOnlyDictionary<string, string?> Fields) : Credential(CredentialKind.Custom);
+
+/// <summary>保留提供方扩展字段，原始授权数据仅通过凭据编解码器持久化。</summary>
+public sealed record MagpieCredential(string RouterAccountId,
+    [property: System.Text.Json.Serialization.JsonIgnore] JsonElement Auth) : Credential(CredentialKind.Magpie)
+{
+    /// <inheritdoc/>
+    public override string ToString() => nameof(MagpieCredential);
+}
 
 /// <summary>属于单个插件账号池的账号。</summary>
 public sealed class Account : IResource
@@ -430,7 +440,16 @@ public sealed record ModelDescriptor(
     bool SupportsReasoning = false,
     IReadOnlyList<string>? ReasoningLevels = null,
     int? ReasoningTokenLimit = null,
-    string? CreditMultiplier = null);
+    string? CreditMultiplier = null)
+{
+    /// <summary>提供方为此模型声明的首选公开请求路径，供测试窗口预选。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? PreferredEndpoint { get; init; }
+
+    /// <summary>提供方声明该模型当前免费。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsFree { get; init; }
+}
 
 /// <summary>模型广场使用的 models.dev 模型能力元数据。</summary>
 public sealed record ModelMetadata(

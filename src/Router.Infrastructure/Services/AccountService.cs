@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Router.Contracts.Domain;
 using Router.Contracts.Host;
 using Router.Infrastructure.Persistence;
@@ -8,7 +9,8 @@ namespace Router.Infrastructure.Services;
 /// <summary>基于 SqlSugar 的账号事实服务。账号不进入二级缓存。</summary>
 public sealed class AccountService(
     SqlSugarDatabase database,
-    ISharedKeyValueStore shortTermState) : IAccountService
+    ISharedKeyValueStore shortTermState,
+    ILogger<AccountService>? logger = null) : IAccountService
 {
     public Task<Account?> GetAsync(
         string pluginKey,
@@ -142,11 +144,8 @@ public sealed class AccountService(
 
         // 重新启用或授权账号时，必须同步清理其快速冷却标记。
         // 插件不应获知或操作宿主内部的 Redis 键。
-        if (account.Status.CooldownUntil is null && shortTermState.IsConfigured)
-        {
-            try { await shortTermState.RemoveAsync(AccountCooldownKey(account.PluginKey, account.Id), cancellationToken); }
-            catch when (!cancellationToken.IsCancellationRequested) { /* 仍以持久化的账号状态为准。 */ }
-        }
+        if (account.Status.CooldownUntil is null)
+            await RemoveCooldownAfterCommitAsync(account.PluginKey, account.Id, cancellationToken);
         return account;
     }
 
@@ -195,11 +194,8 @@ public sealed class AccountService(
             .Where(row => row.Id == account.Id && row.PluginKey == account.PluginKey && row.Platform == account.Platform);
         if (updatesCredential) query = query.Where(row => row.CredentialVersion == expected);
         if (query.ExecuteCommand() == 0) throw new InvalidOperationException("Account was removed or its credential version changed.");
-        if (fields.Contains("status.cooldownUntil", StringComparer.Ordinal) && account.Status.CooldownUntil is null && shortTermState.IsConfigured)
-        {
-            try { await shortTermState.RemoveAsync(AccountCooldownKey(account.PluginKey, account.Id), cancellationToken); }
-            catch when (!cancellationToken.IsCancellationRequested) { }
-        }
+        if (fields.Contains("status.cooldownUntil", StringComparer.Ordinal) && account.Status.CooldownUntil is null)
+            await RemoveCooldownAfterCommitAsync(account.PluginKey, account.Id, cancellationToken);
         return await GetAsync(account.PluginKey, account.Id, cancellationToken) ?? throw new KeyNotFoundException("Account was removed.");
     }
 
@@ -210,7 +206,18 @@ public sealed class AccountService(
         db.Deleteable<AccountEntity>()
             .Where(x => x.Id == id && x.PluginKey == pluginKey)
             .ExecuteCommand();
-        await shortTermState.RemoveAsync(AccountCooldownKey(pluginKey, id), cancellationToken);
+        await RemoveCooldownAfterCommitAsync(pluginKey, id, cancellationToken);
+    }
+
+    // 数据库已提交，短期缓存不可用时仍需让调用方完成运行时同步。
+    private async Task RemoveCooldownAfterCommitAsync(string pluginKey, string id, CancellationToken cancellationToken)
+    {
+        if (!shortTermState.IsConfigured) return;
+        try { await shortTermState.RemoveAsync(AccountCooldownKey(pluginKey, id), cancellationToken); }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger?.LogWarning("账号 {PluginKey}/{AccountId} 已提交，清理冷却缓存失败: {ErrorType}", pluginKey, id, error.GetType().Name);
+        }
     }
 
     public async Task SetCooldownAsync(

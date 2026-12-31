@@ -292,6 +292,26 @@ public sealed class ModelCatalogTests
         retried.Verify(value => value.GetModelsAsync(It.Is<ModelQueryContext>(context => context.ForceRefresh), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
+    [TestMethod]
+    public async Task ModelPlazaKeepsPluginFreeMarker()
+    {
+        using var transport = new ProxyTransportFactory();
+        var registry = new PlatformRegistry();
+        var terminal = new Mock<IPlatformTerminal>();
+        terminal.Setup(value => value.GetModelsAsync(It.IsAny<ModelQueryContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new ModelDescriptor("free-model", "Free Model") { IsFree = true }]);
+        registry.Register(new("provider", "provider", "Provider", terminal.Object));
+        var metadata = new Mock<IModelMetadataCatalog>();
+        metadata.Setup(value => value.GetAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ModelMetadataSnapshot(DateTimeOffset.MinValue, []));
+        var result = await ApiEndpoints.RefreshModelPlazaAsync(
+            new ModelCatalog(registry, transport), metadata.Object, registry, default);
+        var json = JsonSerializer.SerializeToNode(((IValueHttpResult)result).Value, JsonSerializerOptions.Web)!;
+        var model = json["models"]!.AsArray().Single()!;
+        model["id"]!.GetValue<string>().Should().Be("provider/free-model");
+        model["isFree"]!.GetValue<bool>().Should().BeTrue();
+    }
+
     private static Mock<IPlatformTerminal> HealthyTerminal()
     {
         var terminal = new Mock<IPlatformTerminal>();

@@ -1,8 +1,14 @@
 using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
 using Router.Contracts.Domain;
 using Router.Contracts.Host;
 using Router.Contracts.Pipeline;
+using Router.Host.Api;
+using Router.Host.Plugins;
+using Router.Host.Plugins.Magpie;
 using Router.Infrastructure.Services;
 using Router.Infrastructure.Services.Privacy;
 using Router.Host.Privacy;
@@ -22,7 +28,8 @@ public sealed class RouterPipeline(
     ModelMappingStore? modelMappings = null,
     PluginAttemptExecutor? mappedAttempts = null,
     IOptions<PluginExecutionOptions>? executionOptions = null,
-    PrivacyRequestGuard? privacy = null)
+    PrivacyRequestGuard? privacy = null,
+    PluginCatalog? plugins = null)
 {
     public async Task ExecuteAsync(RequestContext context)
     {
@@ -40,6 +47,10 @@ public sealed class RouterPipeline(
         var started = false;
         var cancelled = false;
         RequestUsageTracker? usageTracker = null;
+        MagpieHost? gatewayHost = null;
+        string? gatewayId = null;
+        string? gatewayToken = null;
+        JsonObject? gatewayRequest = null;
         string platform;
         string normalizedModel;
         try
@@ -63,6 +74,56 @@ public sealed class RouterPipeline(
                 else stage?.SetResult("disabled");
             }
             PrivacyForwarding.Clear(context.Request);
+            if (plugins is not null && httpContext?.HttpContext is { } downstream &&
+                downstream.Request.Path.StartsWithSegments("/v1") &&
+                plugins.ActiveMagpieHost is { HasGateway: true } gateway &&
+                context.Request.OriginalBody is { ValueKind: JsonValueKind.Object } originalBody &&
+                JsonNode.Parse(originalBody.GetRawText()) is JsonObject bodyObject)
+            {
+                try
+                {
+                    var gatewayContext = new JsonObject
+                    {
+                        ["endpoint"] = context.Request.Endpoint,
+                        ["model"] = context.Request.Model,
+                        ["stream"] = context.Request.Stream,
+                        ["requestId"] = context.TraceId
+                    };
+                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
+                    budget.CancelAfter(TimeSpan.FromSeconds(30));
+                    var begun = await gateway.GatewayBeginAsync(bodyObject, gatewayContext, budget.Token);
+                    if (begun?["id"]?.ToString() is { Length: > 0 } runId &&
+                        begun["token"]?.ToString() is { Length: > 0 } runToken)
+                    {
+                        gatewayHost = gateway;
+                        gatewayId = runId;
+                        gatewayToken = runToken;
+                        gatewayRequest = begun["body"] as JsonObject ?? bodyObject;
+                        if (!JsonNode.DeepEquals(gatewayRequest, bodyObject))
+                        {
+                            var endpoint = context.Request.Endpoint switch
+                            {
+                                "/v1/completions" => TestEndpoint.Completions,
+                                "/v1/responses" => TestEndpoint.Responses,
+                                "/v1/messages" => TestEndpoint.AnthropicMessages,
+                                _ => TestEndpoint.ChatCompletions
+                            };
+                            var reparsed = RequestParser.Parse(JsonSerializer.SerializeToElement(gatewayRequest), endpoint);
+                            foreach (var pair in context.Request.RequestHeaders) reparsed.RequestHeaders[pair.Key] = pair.Value;
+                            foreach (var pair in context.Request.DownstreamRequestHeaders) reparsed.DownstreamRequestHeaders[pair.Key] = pair.Value;
+                            context.Request = reparsed;
+                        }
+                    }
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException || !context.CancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception, "Magpie gateway request hook failed traceId={TraceId}", context.TraceId);
+                    gatewayHost = null;
+                    gatewayId = null;
+                    gatewayToken = null;
+                    gatewayRequest = null;
+                }
+            }
             context.Items["RequestedModel"] = requestedModel;
             ModelMapping? mapping;
             using (RequestTrace.Measure("routing"))
@@ -163,6 +224,16 @@ public sealed class RouterPipeline(
                 {
                     metrics.OnStreamEnded(context.SelectedPlatform ?? "unknown");
                     cancelled = completion.Cancelled;
+                    if (gatewayId is not null)
+                    {
+                        var runId = gatewayId;
+                        var runToken = gatewayToken!;
+                        var runHost = gatewayHost!;
+                        var requestBody = gatewayRequest;
+                        gatewayId = null;
+                        await GatewayCompletionSafeAsync(runHost, runId, runToken, completion.Cancelled, completion.Success,
+                            requestBody, GatewayReply(context.Response, true), context);
+                    }
                     await CompleteAsync(completion.Success, completion.Usage);
                 });
                 if (inspection is not null)
@@ -170,6 +241,19 @@ public sealed class RouterPipeline(
             }
             else
             {
+                if (gatewayId is not null)
+                {
+                    var runId = gatewayId;
+                    var runToken = gatewayToken!;
+                    var runHost = gatewayHost!;
+                    var requestBody = gatewayRequest;
+                    gatewayId = null;
+                    if (cancelled || context.Response is null)
+                        await GatewayCloseSafeAsync(runHost, runId, runToken, context);
+                    else
+                        await GatewayCompletionSafeAsync(runHost, runId, runToken, false, context.Response.IsSuccess == true,
+                            requestBody, GatewayReply(context.Response, false), context);
+                }
                 await CompleteAsync(context.Response?.IsSuccess == true, context.Response?.Usage);
                 inspection?.Dispose();
             }
@@ -238,6 +322,48 @@ public sealed class RouterPipeline(
                 logger.LogDebug("request log persistence finished traceId={TraceId} durationMs={DurationMs} outcome={Outcome}",
                     context.TraceId, Stopwatch.GetElapsedTime(persistenceStarted).TotalMilliseconds, persistenceOutcome);
             }
+        }
+    }
+
+    private JsonNode? GatewayReply(AdapterResponse? response, bool streaming)
+    {
+        if (response is null) return null;
+        if (streaming) return new JsonObject { ["stream"] = true, ["status"] = response.StatusCode };
+        if (response.RawContent is { Length: > 0 } raw)
+        {
+            try { return JsonNode.Parse(Encoding.UTF8.GetString(raw)); }
+            catch (JsonException) { }
+        }
+        return new JsonObject { ["status"] = response.StatusCode, ["error"] = response.Error };
+    }
+
+    private async Task GatewayCompletionSafeAsync(MagpieHost host, string id, string token, bool cancelled, bool success,
+        JsonObject? request, JsonNode? reply, RequestContext context)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            if (cancelled)
+                await host.GatewayCloseAsync(id, token, timeout.Token);
+            else
+                await host.GatewayFinishAsync(id, token, success, request, reply, timeout.Token);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !context.CancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(exception, "Magpie gateway completion failed traceId={TraceId}", context.TraceId);
+        }
+    }
+
+    private async Task GatewayCloseSafeAsync(MagpieHost host, string id, string token, RequestContext context)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await host.GatewayCloseAsync(id, token, timeout.Token);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !context.CancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(exception, "Magpie gateway close failed traceId={TraceId}", context.TraceId);
         }
     }
 

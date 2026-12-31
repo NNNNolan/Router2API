@@ -82,7 +82,7 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
         foreach (var plugin in index.Plugins)
         {
             if (plugin is null || !SafeId(plugin.Id) || !ids.Add(plugin.Id) || string.IsNullOrWhiteSpace(plugin.Name)
-                || string.IsNullOrWhiteSpace(plugin.Description) || plugin.Runtime is not ("dotnet" or "jint")
+                || string.IsNullOrWhiteSpace(plugin.Description) || plugin.Runtime is not ("dotnet" or "jint" or "magpie" or "magpie-page")
                 || string.IsNullOrWhiteSpace(plugin.Version) || plugin.Asset != plugin.Id + ".zip"
                 || !assets.Add(plugin.Asset) || plugin.SizeBytes is <= 0 or > MaxArchiveBytes
                 || !Regex.IsMatch(plugin.Sha256 ?? "", "^[0-9a-f]{64}$", RegexOptions.CultureInvariant)
@@ -136,6 +136,7 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
                 var entry = index.Plugins.FirstOrDefault(item => item.Id == id)
                     ?? throw new ArgumentException($"Plugin '{id}' is not in this release.");
                 await InstallOneAsync(owner, repo, tag, entry, token);
+                state.MagpieInstallations.Remove(id);
                 state.Installations.RemoveAll(item => item.PluginId == id);
                 state.Installations.Add(new PluginInstallation(id, owner, repo, tag, entry.Sha256, entry.Description,
                     entry.ContentSha256));
@@ -151,7 +152,8 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
         try
         {
             var state = await ReadStateAsync(token);
-            if (state.Installations.RemoveAll(item => item.PluginId == pluginId) > 0)
+            var removed = state.MagpieInstallations.Remove(pluginId);
+            if (state.Installations.RemoveAll(item => item.PluginId == pluginId) > 0 || removed)
                 await WriteStateAsync(state, token);
         }
         finally { _gate.Release(); }
@@ -222,12 +224,12 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
             await CopyBoundedAsync(input, output, entry.Length, token);
             if (output.Length != entry.Length) throw new InvalidDataException("Plugin archive entry length is invalid.");
         }
-        if (!File.Exists(Path.Combine(root, "plugin.json")) &&
+        if (!File.Exists(Path.Combine(root, "plugin.json")) && !File.Exists(Path.Combine(root, "package.json")) &&
             !Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly).Any())
             throw new InvalidDataException("Plugin archive has no manifest or assembly.");
     }
 
-    private static bool SafeArchivePath(string path)
+    internal static bool SafeArchivePath(string path)
         => path.TrimEnd('/').Split('/').All(part =>
             part.Length > 0 && part is not ("." or "..")
             && !part.EndsWith('.') && !part.EndsWith(' ')
@@ -298,7 +300,7 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
     private async Task<SubscriptionState> ReadStateAsync(CancellationToken token)
     {
         if (!File.Exists(StatePath)) return new();
-        await using var stream = File.OpenRead(StatePath);
+        await using var stream = File.Open(StatePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         return await JsonSerializer.DeserializeAsync<SubscriptionState>(stream, JsonOptions, token) ?? new();
     }
 
@@ -335,6 +337,8 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
     {
         public List<PluginRepository> Repositories { get; init; } = [];
         public List<PluginInstallation> Installations { get; init; } = [];
+        public List<MagpieSource> MagpieSources { get; init; } = [];
+        public Dictionary<string, MagpieOrigin> MagpieInstallations { get; init; } = [];
     }
 
     public void Dispose() => _gate.Dispose();

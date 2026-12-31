@@ -52,6 +52,11 @@ function selectModel() {
 }
 
 watch(() => props.requestedModel, selectModel)
+watch(model, id => {
+  const path = models.value.find(item => item.id === id)?.preferredEndpoint
+  const preferred = endpointOptions.find(option => endpointPaths[option.value] === path)
+  if (preferred) endpoint.value = preferred.value
+})
 
 async function loadModels() {
   modelsLoading.value = true
@@ -192,6 +197,6 @@ onBeforeUnmount(releaseAudio)
     </NCard>
   </div>
   <NCard class="info-card" :bordered="false">
-    <NSpace align="center"><span class="live-dot" /><span>测试请求携带宿主 API Key 进入公开 v1 端点；宿主按模型协议转换上游请求，再还原当前端点的响应格式。</span></NSpace>
+    <NSpace align="center"><span class="live-dot" /><span>测试请求携带宿主 API Key 调用公开 v1 接口。选择模型时会预选插件声明的端点，也可以手动切换。</span></NSpace>
   </NCard>
 </template>

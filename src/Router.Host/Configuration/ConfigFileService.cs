@@ -4,6 +4,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Router.Infrastructure.Persistence;
 using Router.Host.Security;
+using Router.Host.Plugins;
+using Router.Host.Plugins.Magpie;
 using Router.Contracts.Host;
 using Router.Infrastructure.Services.Privacy;
 
@@ -34,6 +36,7 @@ public sealed class ConfigFileService(
     IOptionsMonitor<PrivacyOptions>? privacy = null) : IConfigFileService, IDisposable
 {
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private const string PluginOrderSection = "Plugins:Order";
     public void Dispose() => _writeGate.Dispose();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -63,7 +66,17 @@ public sealed class ConfigFileService(
                 retention.CurrentValue.DataRetentionDays,
                 retention.CurrentValue.CleanupCron,
                 pluginLogs.CurrentValue.MinimumPluginLogLevel),
-            new ConfigAppearanceSnapshot(appearance.CurrentValue.Theme, appearance.CurrentValue.ColorMode));
+            new ConfigAppearanceSnapshot(appearance.CurrentValue.Theme, appearance.CurrentValue.ColorMode),
+            MagpieBun.Status(configuration));
+
+    internal static string[] ReadPluginOrder(IConfiguration configuration)
+        => configuration.GetSection(PluginOrderSection).GetChildren()
+            .Select(child => (Index: int.TryParse(child.Key, out var index) ? index : int.MaxValue, child.Value))
+            .OrderBy(item => item.Index)
+            .Select(item => item.Value?.Trim())
+            .Where(key => !string.IsNullOrEmpty(key))
+            .Cast<string>()
+            .ToArray();
 
     public void EnsureCreated()
     {
@@ -115,7 +128,43 @@ public sealed class ConfigFileService(
                 throw new ArgumentException("插件日志最低等级只能是 Debug、Information、Warning 或 Error。", nameof(request));
         }
 
+        JsonArray? pluginOrder = null;
+        if (request.PluginOrder is { } orderUpdate)
+        {
+            if (orderUpdate.Keys is null) throw new ArgumentException("请提供插件顺序列表。", nameof(request));
+            if (orderUpdate.Keys.Count > 512) throw new ArgumentException("插件顺序列表不能超过 512 项。", nameof(request));
+            pluginOrder = new JsonArray();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in orderUpdate.Keys)
+            {
+                var key = raw?.Trim() ?? "";
+                if (!PluginCatalog.SafePluginKey(key))
+                    throw new ArgumentException("插件顺序包含无效的插件 ID。", nameof(request));
+                if (seen.Add(key)) pluginOrder.Add(key);
+            }
+        }
+
         var root = ReadDocument();
+        if (pluginOrder is not null)
+            GetOrCreateObject(root, "Plugins")["Order"] = pluginOrder;
+        if (request.Dashboard is { } update)
+        {
+            var current = DashboardSettings.Destination(configuration, update.PluginKey);
+            if (DashboardSettings.Revision(current) != update.Revision)
+                throw new InvalidOperationException("看板转发已被其他管理员修改，请刷新后重试。");
+            var magpie = GetOrCreateObject(GetOrCreateObject(root, "Plugins"), "Magpie");
+            // 空值覆盖同名环境变量，避免停用后重新启用容器中的默认映射。
+            if (update.Address is not null)
+                GetOrCreateObject(magpie, "Dashboards")[update.PluginKey] = update.Address;
+            if (update.Monitoring.HasValue || update.Address == "")
+                GetOrCreateObject(magpie, "DashboardMonitoring")[update.PluginKey] = update.Monitoring ?? false;
+        }
+        if (request.Magpie?.BunPath is { } bunPath)
+        {
+            bunPath = bunPath.Trim();
+            if (bunPath.Length > 0 && MagpieBun.Validate(bunPath) is { } error) throw new ArgumentException(error, nameof(request));
+            GetOrCreateObject(GetOrCreateObject(root, "Plugins"), "Magpie")["BunPath"] = bunPath;
+        }
         if (request.Auth is { } authUpdate)
         {
             var authNode = GetOrCreateObject(root, "Auth");
@@ -213,7 +262,7 @@ public sealed class ConfigFileService(
         if (!File.Exists(FilePath)) return new JsonObject();
         try
         {
-            return JsonNode.Parse(File.ReadAllText(FilePath)) as JsonObject ?? new JsonObject();
+            return JsonNode.Parse(File.ReadAllText(FilePath), new JsonNodeOptions { PropertyNameCaseInsensitive = true }) as JsonObject ?? new JsonObject();
         }
         catch (JsonException exception)
         {
@@ -251,7 +300,12 @@ public sealed record ConfigSnapshot(
     ConfigDatabaseSnapshot Database,
     ConfigRedisSnapshot Redis,
     ConfigLoggingSnapshot Logging,
-    ConfigAppearanceSnapshot Appearance);
+    ConfigAppearanceSnapshot Appearance,
+    MagpieBunStatus Magpie);
+
+public sealed record ConfigMagpieUpdate(string? BunPath);
+
+public sealed record ConfigPluginOrderUpdate(IReadOnlyList<string>? Keys);
 
 public sealed record ConfigAuthSnapshot(
     bool AdminEnabled,
@@ -272,12 +326,16 @@ public sealed record ConfigAppearanceSnapshot(string Theme, string ColorMode = "
 
 public sealed class ConfigUpdateRequest
 {
+    internal DashboardUpdate? Dashboard { get; init; }
+    public ConfigMagpieUpdate? Magpie { get; init; }
     public ConfigAuthUpdate? Auth { get; init; }
     public ConfigDatabaseUpdate? Database { get; init; }
     public ConfigRedisUpdate? Redis { get; init; }
     public ConfigLoggingUpdate? Logging { get; init; }
     /// <summary>可选的界面主题变更；省略时保留已有设置。</summary>
     public ConfigAppearanceUpdate? Appearance { get; init; }
+    /// <summary>插件管理页的已安装插件展示顺序；省略时保持已有配置。</summary>
+    public ConfigPluginOrderUpdate? PluginOrder { get; init; }
     /// <summary>护栏设置完整快照；省略时保持已有配置。</summary>
     public PrivacyOptions? Privacy { get; init; }
 }

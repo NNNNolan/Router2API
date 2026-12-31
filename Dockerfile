@@ -24,7 +24,11 @@ RUN dotnet publish src/Router.Host/Router.Host.csproj -c Release -a "$TARGETARCH
 # 仅复制目标架构的 ICU 和时区文件，不运行目标架构程序。
 FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-alpine-extra AS runtime-deps
 
+# 与最终镜像使用相同的目标架构和 musl 运行环境。
+FROM oven/bun:1.4.2-alpine AS bun
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS runtime
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /app
 ENV ASPNETCORE_URLS=http://+:8080
 ENV DOTNET_RUNNING_IN_CONTAINER=true

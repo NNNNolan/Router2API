@@ -37,6 +37,11 @@
     "MinimumPluginLogLevel": "Information"
   },
   "Plugins": {
+    "Magpie": {
+      "BunPath": "",
+      "Dashboards": {},
+      "DashboardMonitoring": {}
+    },
     "Execution": {
       "QueueTimeout": "00:00:02",
       "SetupTimeout": "00:01:00",

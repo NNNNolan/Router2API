@@ -2,7 +2,7 @@
   <PropertyGroup>
     <RootNamespace>Router.Host</RootNamespace>
     <AssemblyName>Router.Host</AssemblyName>
-    <Version>2.2.3</Version>
+    <Version>2.2.4</Version>
     <!-- 发布时仅覆盖宿主版本，不改变 Contracts 或其他项目的程序集版本。 -->
     <Version Condition="'$(HostVersion)' != ''">$(HostVersion)</Version>
     <UserSecretsId>Router2API-Public</UserSecretsId>
@@ -10,6 +10,7 @@
     <FrontendDistDirectory>$(MSBuildProjectDirectory)\..\..\web\dist</FrontendDistDirectory>
   </PropertyGroup>
   <ItemGroup>
+    <None Update="Plugins/Magpie/Runtime/*" TargetPath="MagpieRuntime/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="..\Router.Contracts\Router.Contracts.csproj" />
 
     <ProjectReference Include="..\Router.Infrastructure\Router.Infrastructure.csproj" />

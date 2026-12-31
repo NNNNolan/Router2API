@@ -47,6 +47,20 @@ internal sealed class PluginHttpClient(
     public bool ObservedTransportFailure => Volatile.Read(ref _transportFailure) == 1;
     public bool ObservedProxyFault => Volatile.Read(ref _proxyFault) == 1;
 
+    // 进程外传输复用本次尝试的节点租约，生命周期仍由宿主控制。
+    internal async Task<string> BindExternalTransportAsync(CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        var binding = await EnsureProxyAsync(cancellationToken);
+        if (binding is null)
+        {
+            Volatile.Write(ref _usedDirect, 1);
+            return "direct";
+        }
+        Volatile.Write(ref _usedProxy, 1);
+        return binding.Proxy.ToUri().AbsoluteUri;
+    }
+
     public Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead,

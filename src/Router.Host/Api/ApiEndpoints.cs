@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Security.Cryptography;
 using System.Reflection;
 using Microsoft.AspNetCore.Mvc;
@@ -9,6 +10,7 @@ using Router.Contracts.Pipeline;
 using Router.Host.Configuration;
 using Router.Host.Pipeline;
 using Router.Host.Plugins;
+using Router.Host.Plugins.Magpie;
 using Router.Host.Security;
 using Router.Host.Tracing;
 using Router.Infrastructure.Services;
@@ -73,10 +75,15 @@ public static class ApiEndpoints
         app.MapPost("/api/admin/proxy-subscriptions/{id}/refresh", RefreshSubscriptionAsync);
 
         app.MapGet("/api/admin/plugins", (IPluginCatalog catalog) => Results.Ok(catalog.All));
+        app.MapGet("/api/admin/plugins/order", (IConfiguration configuration) =>
+            Results.Ok(new { keys = ConfigFileService.ReadPluginOrder(configuration) }));
+        app.MapPut("/api/admin/plugins/order", SavePluginOrderAsync);
         MapPluginReloadEndpoints(app);
         app.MapPost("/api/admin/plugins/{pluginKey}/state", SetPluginStateAsync);
         app.MapGet("/api/admin/plugins/{pluginKey}/manifest", GetPluginManifest);
-        app.MapGet("/api/admin/plugins/{pluginKey}/page", GetPluginPage);
+        app.MapGet("/api/admin/plugins/{pluginKey}/options", GetPluginOptions);
+        app.MapPut("/api/admin/plugins/{pluginKey}/options", SavePluginOptionsAsync);
+        MapPluginPages(app);
         app.MapPost("/api/admin/plugins/{pluginKey}/tasks/{taskName}/run", RunPluginTaskAsync);
         app.MapGet("/api/admin/task-logs", GetTaskLogsAsync);
         app.MapGet("/api/admin/plugin-logs", GetPluginLogsAsync);
@@ -342,6 +349,7 @@ public static class ApiEndpoints
         JsonElement body,
         IAccountService accounts,
         IPlatformRegistry registry,
+        IPluginCatalog catalog,
         CancellationToken cancellationToken)
     {
         var registration = registry.Get(platform);
@@ -354,6 +362,31 @@ public static class ApiEndpoints
             return Results.NotFound(new { error = "account not found" });
         if (existing is not null && !string.Equals(existing.Platform, platform, StringComparison.OrdinalIgnoreCase))
             return Results.BadRequest(new { error = "account platform cannot be changed" });
+        if (PluginCatalog.IsMagpiePlatform(registration.Terminal))
+        {
+            if (existing is null || ReadObject(body, "credential", "credentials") is not null)
+                return Results.BadRequest(new { error = "请通过 Magpie 登录关联账号。" });
+            var updates = new List<string>();
+            if (body.TryGetProperty("enabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                if (enabled.GetBoolean() && existing.Credential is MagpieCredential magpie && magpie.Auth.GetProperty("type").GetString() == "signedOut")
+                    return Results.BadRequest(new { error = "请先重新授权该账号。" });
+                existing.Status.State = enabled.GetBoolean() ? ResourceState.Active : ResourceState.Disabled;
+                updates.Add("status.state");
+            }
+            var label = ReadString(body, "label", "displayName")?.Trim();
+            if (label is { Length: 0 or > 128 } || label is null && updates.Count == 0)
+                return Results.BadRequest(new { error = "请填写 1 至 128 个字符的显示名称。" });
+            if (label is not null)
+            {
+                existing.Label = label;
+                updates.Add("label");
+            }
+            var saved = await accounts.PatchAsync(existing, updates, cancellationToken);
+            if (updates.Contains("status.state") && catalog is PluginCatalog host)
+                await host.SyncMagpieAccountAsync(saved, cancellationToken);
+            return Results.Ok(ToAccountDto(saved));
+        }
         var credential = ParseCredential(body);
         if (credential is null)
             return Results.BadRequest(new { error = "a supported credential is required" });
@@ -380,6 +413,7 @@ public static class ApiEndpoints
         string id,
         string? pluginKey,
         IAccountService accounts,
+        IPluginCatalog catalog,
         CancellationToken cancellationToken)
     {
         var account = pluginKey is null
@@ -387,6 +421,8 @@ public static class ApiEndpoints
             : await accounts.GetAsync(pluginKey, id, cancellationToken);
         if (account is null) return Results.NotFound();
         await accounts.DeleteAsync(account.PluginKey, id, cancellationToken);
+        if (account.Credential is MagpieCredential && catalog is PluginCatalog host)
+            await host.SyncMagpieAccountAsync(account, cancellationToken);
         return Results.NoContent();
     }
 
@@ -566,10 +602,64 @@ public static class ApiEndpoints
             })
             : Results.NotFound();
 
-    private static IResult GetPluginPage(string pluginKey, IPluginCatalog catalog)
-        => catalog.GetMainPage(pluginKey) is { } page
+    internal static void MapPluginPages(WebApplication app)
+    {
+        app.MapGet("/api/admin/plugins/{pluginKey}/page", GetPluginPage);
+        app.MapGet("/api/admin/magpie/dashboards", MagpieDashboard.List);
+        app.MapGet("/api/admin/magpie/dashboards/{pluginKey}/status", MagpieDashboard.StatusAsync);
+        app.MapPut("/api/admin/magpie/dashboards/{pluginKey}", MagpieDashboard.SaveAsync);
+        app.MapPost("/api/admin/magpie/dashboards/{pluginKey}/proxy", MagpieDashboard.IssueProxy);
+        app.Map("/api/admin/plugins/{pluginKey}/dashboard/{**path}", MagpieDashboard.ReadAsync);
+        app.Map("/api/magpie/dashboard/{token}/{**path}", MagpieDashboard.ProxyAsync);
+    }
+
+    private static IResult GetPluginPage(string pluginKey, IPluginCatalog catalog, IConfiguration configuration, HttpContext context, bool direct = false)
+    {
+        if (catalog is PluginCatalog host && host.GetMagpiePage(pluginKey) is { } magpie)
+        {
+            if (magpie.PageOnly)
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                if (DashboardSettings.Destination(configuration, pluginKey) is { } address)
+                    return context.Items[typeof(AdminPrincipal)] is AdminPrincipal
+                        ? Results.Ok(new { kind = "magpie-dashboard", revision = DashboardSettings.Revision(address) })
+                        : Results.Unauthorized();
+                // 已打开的直连入口只需检查转发状态，避免重复下发整包静态资源。
+                if (direct) return Results.NoContent();
+            }
+            return Results.Ok(magpie);
+        }
+        if (catalog.Get(pluginKey) is { Runtime: "magpie", State: "Active", HasMainPage: true } subscription)
+            return Results.Ok(new { kind = "magpie-subscription", subscription.Name, subscription.Version });
+        return catalog.GetMainPage(pluginKey) is { } page
             ? Results.Content(page.Html, "text/html; charset=utf-8")
             : Results.NotFound();
+    }
+
+    private static IResult GetPluginOptions(string pluginKey, IPluginCatalog catalog)
+    {
+        if (!PluginCatalog.SafePluginKey(pluginKey)) return Results.BadRequest(new { error = "非法的插件标识。" });
+        if (catalog is not PluginCatalog host || !host.HasInstalledMagpiePackage(pluginKey))
+            return Results.NotFound(new { error = "Magpie 插件未安装。" });
+        return Results.Ok(host.GetMagpiePluginOptions(pluginKey));
+    }
+
+    private static async Task<IResult> SavePluginOptionsAsync(string pluginKey, JsonObject options, IPluginCatalog catalog,
+        CancellationToken cancellationToken)
+    {
+        if (catalog is not PluginCatalog host) return Results.NotFound(new { error = "Magpie 插件未安装。" });
+        try
+        {
+            return Results.Ok(await host.SaveMagpiePluginOptionsAsync(pluginKey, options, cancellationToken));
+        }
+        catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
+        catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+        catch (InvalidDataException exception) { return Results.BadRequest(new { error = exception.Message }); }
+        catch (InvalidOperationException exception)
+        {
+            return Results.Json(new { error = exception.Message }, statusCode: StatusCodes.Status409Conflict);
+        }
+    }
 
     private static async Task<IResult> RunPluginTaskAsync(
         string pluginKey,
@@ -676,6 +766,23 @@ public static class ApiEndpoints
             return Results.BadRequest(new { error = exception.Message });
         }
         catch (InvalidOperationException exception)
+        {
+            return Results.BadRequest(new { error = exception.Message });
+        }
+    }
+
+    private static async Task<IResult> SavePluginOrderAsync(
+        ConfigPluginOrderUpdate request,
+        IConfigFileService config,
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await config.SaveAsync(new ConfigUpdateRequest { PluginOrder = request }, cancellationToken);
+            return Results.Ok(new { keys = ConfigFileService.ReadPluginOrder(configuration) });
+        }
+        catch (ArgumentException exception)
         {
             return Results.BadRequest(new { error = exception.Message });
         }
@@ -961,12 +1068,20 @@ public static class ApiEndpoints
             .Select(target => $"{target.Platform}/{target.Model}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var models = await catalog.ListAsync(cancellationToken);
+        var endpoints = models.ToLookup(model => model.Id, model => model.PreferredEndpoint, StringComparer.OrdinalIgnoreCase);
+        ModelDescriptor DescribeMapping(ModelMapping mapping)
+        {
+            var paths = mapping.Targets.Where(IsAvailable)
+                .SelectMany(target => endpoints[$"{target.Platform}/{target.Model}"].DefaultIfEmpty())
+                .Distinct().Take(2).ToArray();
+            return new ModelDescriptor(mapping.Name, mapping.Name) { PreferredEndpoint = paths.Length == 1 ? paths[0] : null };
+        }
         return Results.Ok(new
         {
             @object = "list",
             data = models.Where(model => !hiddenModels.Contains(model.Id))
                 .Concat(activeMappings.Where(mapping => mapping.Targets.Any(IsAvailable))
-                    .Select(mapping => new ModelDescriptor(mapping.Name, mapping.Name)))
+                    .Select(DescribeMapping))
         });
     }
 
@@ -997,6 +1112,7 @@ public static class ApiEndpoints
             name = registration.Name,
             pluginKey = registration.PluginKey,
             displayName = registration.DisplayName,
+            magpie = PluginCatalog.IsMagpiePlatform(registration.Terminal),
             credentialKinds = PluginCatalog.GetDeclaredCredentialKinds(registration.Terminal),
             probeEndpoint = registration.ProbeEndpoint,
             enabled = registration.Enabled
@@ -1045,7 +1161,8 @@ public static class ApiEndpoints
                     reasoningLevels = metadata?.ReasoningLevels is { Count: > 0 }
                         ? metadata.ReasoningLevels
                         : pluginModel.ReasoningLevels ?? Array.Empty<string>(),
-                    reasoningTokenLimit = metadata?.ReasoningTokenLimit ?? pluginModel.ReasoningTokenLimit
+                    reasoningTokenLimit = metadata?.ReasoningTokenLimit ?? pluginModel.ReasoningTokenLimit,
+                    isFree = pluginModel.IsFree
                 };
             })
             .Where(model => model is not null)
@@ -1170,6 +1287,7 @@ public static class ApiEndpoints
             OAuthCredential => ["access_token", "refresh_token", "id_token", "account_id", "domain", "enterprise_id", "nickname"],
             BearerTokenCredential => ["token"],
             CookieCredential => ["cookie"],
+            MagpieCredential magpie => MagpieAccounts.Summary(magpie).Keys.ToArray(),
             CustomCredential custom => custom.Fields.Keys.ToArray(),
             _ => []
         };
@@ -1202,6 +1320,8 @@ public static class ApiEndpoints
             case CookieCredential cookie:
                 values["cookie"] = cookie.Cookie;
                 break;
+            case MagpieCredential magpie:
+                return MagpieAccounts.Summary(magpie);
             case CustomCredential custom:
                 foreach (var pair in custom.Fields)
                     values[pair.Key] = pair.Value;

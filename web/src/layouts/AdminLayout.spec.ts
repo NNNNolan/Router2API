@@ -16,6 +16,7 @@ function plugin(pluginKey: string, state = 'Active', hasMainPage = true): Plugin
     pluginKey, name: pluginKey, state, hasMainPage,
     version: '1.0.0', runtime: 'dotnet', description: null, directoryPath: '', loadedAt: '', inFlight: 0,
     mainPageTitle: hasMainPage ? `${pluginKey} 页面` : null, mainPageVersion: null, tasks: [], routes: [],
+    hasDashboard: false, hasRealPage: hasMainPage, requiresBackend: false, pageOnly: false, hasProviders: false,
   }
 }
 
@@ -111,6 +112,8 @@ describe('顶部和移动端导航', () => {
       const menu = nav.findAll('details').find(item => item.text().includes('插件管理'))!
       ;(menu.element as HTMLDetailsElement).open = true
       expect(menu.find('a[href="/plugins"]').exists()).toBe(true)
+      expect(menu.get('a[href="/magpie-subscriptions"]').text()).toContain('Magpie 订阅')
+      expect(menu.get('a[href="/settings/dashboards"]').text()).toContain('看板转发')
       expect(menu.find('a[href="/plugins/active"]').exists()).toBe(true)
       await menu.get('summary').trigger('keydown', { key: 'Escape' })
       expect((menu.element as HTMLDetailsElement).open).toBe(false)
@@ -139,6 +142,22 @@ describe('顶部和移动端导航', () => {
     expectMenus(['active'])
     expect(view.findAll('.plugin-card a').filter(link => link.text() === '配置账号').map(link => link.attributes('href')))
       .toEqual(['/accounts?plugin=active', '/accounts?plugin=headless'])
+  })
+
+  it('纯提供方订阅插件不单独占用插件菜单，统一进入 Magpie 订阅管理', async () => {
+    const subscription = {
+      ...plugin('magpie-workbuddy', 'Active', true),
+      runtime: 'magpie',
+      hasProviders: true,
+      hasRealPage: false,
+      hasDashboard: false,
+      pageOnly: false,
+    }
+    const { view } = await renderPlugins([subscription, plugin('page')])
+    expectMenus(['page'])
+    for (const label of ['主导航', '移动端主导航']) {
+      expect(view.get(`nav[aria-label="${label}"]`).find('a[href="/magpie-subscriptions"]').exists()).toBe(true)
+    }
   })
 
   it.each([true, false])('切换插件后同步刷新两端菜单，没有页面时不新增入口（hasPage=%s）', async hasPage => {

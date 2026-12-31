@@ -46,13 +46,15 @@
 
 ## 3. 发现、准备、启动、切换
 
-源码：[PluginCatalog](../src/Router.Host/Plugins/PluginCatalog.cs)、[两个 loader](../src/Router.Host/Plugins/JintPackageLoader.cs)、[LoadedPlugin](../src/Router.Host/Plugins/LoadedPlugin.cs)。
+源码：[PluginCatalog](../src/Router.Host/Plugins/PluginCatalog.cs)、[Jint 加载器](../src/Router.Host/Plugins/JintPackageLoader.cs)、[Magpie 批量加载](../src/Router.Host/Plugins/PluginCatalog.Magpie.cs)、[LoadedPlugin](../src/Router.Host/Plugins/LoadedPlugin.cs)。
 
-### 3.1 两类包共用一个注册结果
+### 3.1 三类包共用一个注册结果
 
 ```text
 plugins/<name>
   ├─ JS: plugin.json → JsPluginPackage → JintPackageLoader
+  ├─ Magpie 提供方: package.json → SwitchMagpieAsync → 共享 Bun 进程
+  ├─ Magpie 页面: magpie.page.file → MagpiePageLoader → 沙箱 iframe
   └─ C#: 主程序集/依赖 → DotNetPackageLoader
                     ↓
   LoadedPlugin
@@ -63,7 +65,13 @@ plugins/<name>
 
 目录以点开头时不作为正常安装包发现；`.disabled` 标记让已停用包保持停用。JS manifest/路径/体积/导出无效会导致候选加载失败，不能把失败转成“成功的空插件”。
 
-### 3.2 当前切换的真实顺序
+### 3.2 版本切换
+
+Magpie 按已启用的提供方集合切换。宿主创建独立快照，向新 Bun 进程一次发送所有提供方包的 `init`，核对返回的提供方和平台归属。校验失败时保留旧进程。成功后逐平台注册新终端，旧进程等待登录操作和在途请求结束再退出。下一轮切换须等上一轮排空。账号关联、运行环境和安装方式见 [Magpie 市场](../README.md#magpie-市场)。
+
+声明 `magpie.page.file` 的静态页面包独立加载。宿主返回入口 HTML 和同目录下的本地资源，管理页在 `allow-scripts` 沙箱中注入 `window.magpie` 和表单样式。桥接支持 `ready`、`theme`、`onTheme`、按插件保存到当前浏览器的 `options.get/set`，以及清单授权的 `read('usage:summary')`。父页面校验消息来源、通道、读取权限和时间范围，只回传汇总及分模型数据。
+
+C# 和 Jint 按单包切换。
 
 1. 持有 reload 锁，选 loader，为候选创建独立 `.staging` 快照目录。
 2. JS 读取并验证清单/资源，准备 ESM；DLL 复制包并在可回收加载上下文中反射发现终端。
@@ -111,7 +119,7 @@ flowchart TD
     C --> D["读取本次平台策略快照，创建总调用 scope"]
     D --> E["原生候选过滤 + 可选批量 JS 选号"]
     E --> F["取得账号租约，创建 attempt client / setup deadline"]
-    F --> G["C# InvokeAsync 或新的 Jint invocation"]
+    F --> G["C# InvokeAsync、Jint invocation 或 Magpie load / fetch"]
     G --> H["返回 response + attempt decision"]
     H --> I["宿主校验并执行一次账号/代理动作"]
     I --> J{"还可重试，且未返回流?"}

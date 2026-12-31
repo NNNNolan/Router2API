@@ -6,7 +6,7 @@ using Router.Infrastructure.Services;
 
 namespace Router.Host.Plugins;
 
-/// <summary>两种运行时输出相同的已验证包；Catalog 不再反射 DLL 或解释 JS manifest。</summary>
+/// <summary>各运行时输出相同的已验证包；Catalog 不再反射 DLL 或解释 JS manifest。</summary>
 internal interface IPluginPackageLoader
 {
     string Runtime { get; }
@@ -52,6 +52,7 @@ internal sealed class LoadedPlugin(
     public IReadOnlyList<LoadedPlatform> Platforms { get; } = platforms;
     public IReadOnlyList<PluginEndpointDefinition> Endpoints { get; } = endpoints;
     public PluginMainPage? MainPage { get; } = mainPage;
+    public Magpie.MagpiePage? MagpiePage { get; init; }
     private IEnumerable<PluginJobManager> JobManagers => Platforms.Select(platform => platform.Host.Services.Jobs).OfType<PluginJobManager>().Distinct();
     public int JobInFlight => JobManagers.Sum(manager => manager.InFlight);
 
@@ -116,18 +117,28 @@ internal sealed class LoadedPlugin(
     }
 
     public PluginDescriptor Describe(string name, string directory) => new(
-        PluginKey, name, Version, "Active", directory, DateTimeOffset.UtcNow, 0,
-        HasMainPage: MainPage is not null, MainPageTitle: MainPage?.Title, MainPageVersion: MainPage?.Version,
+        PluginKey, MainPage?.Title ?? MagpiePage?.ExternalTitle ?? name, Version, "Active", directory, DateTimeOffset.UtcNow, 0,
+        HasMainPage: MainPage is not null || MagpiePage is not null,
+        MainPageTitle: MainPage?.Title ?? MagpiePage?.ExternalTitle ?? name, MainPageVersion: Version,
         Tasks: Platforms.SelectMany(platform => platform.Tasks)
             .Select(task => new PluginTaskDescriptor(task.Name, task.Cron, task.Description))
             .DistinctBy(task => task.Name, StringComparer.OrdinalIgnoreCase).ToArray(),
         Routes: Endpoints.Where(endpoint => endpoint.Auth != PluginAuthPolicy.Internal)
             .Select(endpoint => endpoint.Route).Distinct(StringComparer.OrdinalIgnoreCase).ToArray())
-        { Runtime = Runtime, Description = Description };
+        {
+            Runtime = Runtime,
+            Description = Description,
+            HasDashboard = MagpiePage?.HasDashboard ?? false,
+            HasRealPage = MagpiePage?.HasRealPage ?? false,
+            RequiresBackend = MagpiePage?.RequiresBackend ?? false,
+            PageOnly = MagpiePage?.PageOnly ?? false,
+            HasProviders = Platforms.Count > 0
+        };
 
     public void Validate()
     {
-        if (Platforms.Count == 0 || Platforms.Any(platform => !PluginKey.Equals(platform.PluginKey, StringComparison.OrdinalIgnoreCase))
+        if (Platforms.Count == 0 && MagpiePage is null && Runtime != "magpie"
+            || Platforms.Any(platform => !PluginKey.Equals(platform.PluginKey, StringComparison.OrdinalIgnoreCase))
             || Platforms.Select(platform => platform.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != Platforms.Count)
             throw new InvalidOperationException("A package must declare unique platforms under one PluginKey.");
         if (Endpoints.Select(endpoint => $"{endpoint.Method}:{endpoint.Route}").Distinct(StringComparer.OrdinalIgnoreCase).Count() != Endpoints.Count)

@@ -193,6 +193,11 @@ public sealed class DatabaseInitializerTests
             saved.Status.CooldownUntil = null;
             await accounts.SaveAsync(saved);
             state.Verify(value => value.RemoveAsync("account:cooldown:myai:account-refresh", It.IsAny<CancellationToken>()), Times.Once);
+
+            state.Setup(value => value.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("Redis offline"));
+            await accounts.DeleteAsync("myai", saved.Id);
+            (await accounts.GetAsync("myai", saved.Id)).Should().BeNull();
         }
         finally
         {

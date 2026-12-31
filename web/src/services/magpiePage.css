@@ -1,0 +1,128 @@
+/* 仅注入 Magpie 的沙箱。低优先级基础样式留给插件自己的组件覆盖。 */
+:root {
+  container-type: inline-size;
+  --magpie-font: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --magpie-accent-soft: color-mix(in srgb, var(--magpie-accent) 12%, transparent);
+  --control-border: color-mix(in srgb, var(--magpie-line) 88%, var(--magpie-fg));
+  --action: #2860ed;
+  --action-hover: #1c4ed8;
+}
+:root[data-mode="dark"] { --action: #356bf3; --action-hover: #477af6; }
+:where(body) {
+  background: var(--magpie-bg);
+  color: var(--magpie-fg);
+  font: 14px/1.6 var(--magpie-font);
+  -webkit-font-smoothing: antialiased;
+}
+:where(input, select, textarea, button) {
+  box-sizing: border-box;
+  font: inherit;
+  color: inherit;
+  accent-color: var(--magpie-accent);
+}
+:where(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=hidden]), select, textarea, button:not([role=tab])) {
+  min-height: 42px;
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  background: var(--magpie-card);
+  padding: 9px 13px;
+  box-shadow: 0 1px 2px rgb(16 24 40 / 5%);
+  transition: background-color .16s, border-color .16s, box-shadow .16s, transform .16s;
+}
+:where(input, textarea)::placeholder { color: var(--magpie-muted); opacity: .85; }
+:where(input, select, textarea):focus {
+  outline: none;
+  border-color: var(--magpie-accent);
+  box-shadow: 0 0 0 4px var(--magpie-accent-soft);
+}
+:where(input, textarea)[aria-invalid=true] { border-color: var(--magpie-red); }
+:where(button, input[type=submit]) { cursor: pointer; font-weight: 600; }
+:where(button, input[type=submit]):focus-visible { outline: 3px solid var(--magpie-accent); outline-offset: 3px; }
+:where(button, input[type=submit]):disabled { opacity: .5; cursor: not-allowed; }
+:where(button):enabled:hover { border-color: var(--magpie-accent); color: var(--magpie-accent); }
+:where(button):enabled:active { transform: translateY(1px); }
+:where(main > button, form button[type=submit], input[type=submit]) {
+  padding-inline: 20px;
+  border-color: transparent;
+  background: var(--action);
+  color: #fff;
+  box-shadow: 0 2px 4px rgb(31 71 190 / 16%), inset 0 1px rgb(255 255 255 / 14%);
+}
+:where(main > button, form button[type=submit], input[type=submit]):enabled:hover {
+  color: #fff;
+  background: var(--action-hover);
+  border-color: transparent;
+  box-shadow: 0 4px 12px rgb(31 71 190 / 22%);
+}
+
+/* 飞书侧边栏的原版脚本会重写按钮文案，图形用伪元素保留。 */
+body:has(main > #web-url) {
+  padding: clamp(20px, 8vh, 80px) clamp(12px, 4cqi, 32px);
+  background: color-mix(in srgb, var(--magpie-bg) 96%, var(--action));
+}
+main:has(> #web-url) {
+  box-sizing: border-box;
+  max-width: 600px;
+  margin: 0 auto;
+  padding: clamp(20px, 5cqi, 36px);
+  border: 1px solid var(--magpie-line);
+  border-radius: 20px;
+  background: var(--magpie-card);
+  box-shadow: 0 12px 36px -16px rgb(20 42 93 / 16%), 0 2px 4px rgb(20 42 93 / 3%);
+}
+main:has(> #web-url) h1 {
+  position: relative;
+  margin: 0 0 6px;
+  padding-left: 66px;
+  font-size: 22px;
+  line-height: 1.3;
+  letter-spacing: -.02em;
+  color: var(--magpie-heading);
+}
+main:has(> #web-url) h1::before, main:has(> #web-url) h1::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 50px;
+  height: 50px;
+  border-radius: 15px;
+  background: var(--magpie-accent-soft);
+}
+main:has(> #web-url) h1::after {
+  border-radius: 0;
+  background: linear-gradient(125deg, #17c6cd 25%, #3066f5 65%);
+  clip-path: polygon(20% 48%, 78% 22%, 58% 80%, 47% 58%, 67% 35%, 41% 54%);
+}
+main:has(> #web-url) [data-t=setup] { margin: 0 0 30px 66px; }
+main:has(> #web-url) label { margin: 0 0 8px; color: var(--magpie-heading); }
+#web-url { min-height: 46px; font-size: 15px; }
+#hint, #steps { font-size: 13px; line-height: 1.65; }
+#web-url + #hint { margin: 9px 0 22px; }
+#generate { width: 100%; min-height: 44px; font-size: 15px; }
+#generate::after { content: '→'; display: inline-block; margin-left: 9px; font: 19px/1 system-ui; vertical-align: -1px; }
+#generate + #error:not(:empty) { margin: 12px 0 0; font-size: 13px; }
+#result:has(#applink) { margin-top: 24px; padding-top: 22px; border-top: 1px solid var(--magpie-line); }
+#applink { background: color-mix(in srgb, var(--magpie-card) 94%, var(--magpie-muted)); }
+#result #steps { margin-bottom: 0; }
+
+/* 用量速览的分段按钮保持紧凑。 */
+.seg[role=tablist] { gap: 3px; padding: 4px; border: 0; border-radius: 11px; background: color-mix(in srgb, var(--magpie-bg) 91%, var(--magpie-muted)); }
+.seg[role=tablist] button { cursor: pointer; padding: 6px 12px; border-radius: 8px; font-weight: 500; }
+.seg[role=tablist] button[aria-selected=true] { background: var(--magpie-card); color: var(--magpie-accent); box-shadow: 0 1px 4px #0002; }
+.seg[role=tablist] button:hover { color: var(--magpie-accent); }
+#tiles .tile { border-radius: 14px; padding: 16px; }
+#tiles .tile .v { font-size: 24px; font-variant-numeric: tabular-nums; }
+@container (max-width: 480px) {
+  body:has(main > #web-url) { padding-top: 22px; }
+  #tiles.tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  main:has(> #web-url) h1 { padding: 0 0 0 50px; line-height: 40px; font-size: 20px; }
+  main:has(> #web-url) h1::before, main:has(> #web-url) h1::after { top: 0; width: 40px; height: 40px; border-radius: 12px; }
+  main:has(> #web-url) [data-t=setup] { margin: 14px 0 24px; }
+  #web-url { font-size: 16px; }
+  #tiles .tile { padding: 12px; }
+  .seg[role=tablist] button { padding: 6px 9px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :where(input, select, textarea, button) { transition: none; }
+}

@@ -161,7 +161,8 @@ function updatedAt(value: string) {
           </div>
           <h3 :title="model.displayName">{{ model.displayName }}</h3>
           <p class="model-card-id" :title="model.id">{{ model.id }}</p>
-          <div v-if="model.contextWindow || model.inputLimit || model.outputLimit" class="model-card-badges">
+          <div v-if="model.isFree || model.contextWindow || model.inputLimit || model.outputLimit" class="model-card-badges">
+            <span v-if="model.isFree" class="model-badge free-badge" title="提供方声明当前免费">免费</span>
             <span v-if="model.contextWindow" class="model-badge"><strong>{{ formatLimit(model.contextWindow) }}</strong> 上下文</span>
             <span v-if="model.inputLimit" class="model-badge" :title="`最大输入 ${model.inputLimit.toLocaleString()} Token`">输入 {{ formatLimit(model.inputLimit) }}</span>
             <span v-if="model.outputLimit" class="model-badge" :title="`最大输出 ${model.outputLimit.toLocaleString()} Token`">输出 {{ formatLimit(model.outputLimit) }}</span>

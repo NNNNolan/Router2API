@@ -99,6 +99,28 @@ describe('测试窗口', () => {
     expect(send).toHaveBeenCalledWith('/v1/chat/completions', expect.objectContaining({ model: target }), 'test-key')
   })
 
+  it('按模型声明预选端点，从 Messages 模型切回 Chat 时更新请求体', async () => {
+    const native = 'workbuddy/native'
+    const chat = 'workbuddy-ai/claude'
+    vi.spyOn(api, 'models').mockResolvedValue({ data: [
+      { id: chat, displayName: 'Chat', preferredEndpoint: '/v1/chat/completions' },
+      { id: native, displayName: 'Native', preferredEndpoint: '/v1/messages' },
+    ] })
+    vi.spyOn(api, 'rawApiKey').mockResolvedValue({ key: 'test-key' })
+    const send = vi.spyOn(api, 'v1Request').mockResolvedValue({ status: 200, body: '{}', contentType: 'application/json', audio: null })
+    const page = render(native)
+    await flushPromises()
+    await page.get('button').trigger('click')
+    await flushPromises()
+    expect(send).toHaveBeenLastCalledWith('/v1/messages', expect.objectContaining({ model: native, max_tokens: 1024, stream: false }), 'test-key')
+    page.findAllComponents(NSelect)[1]!.vm.$emit('update:value', chat)
+    await flushPromises()
+    await page.get('button').trigger('click')
+    await flushPromises()
+    expect(send).toHaveBeenLastCalledWith('/v1/chat/completions', expect.objectContaining({ model: chat, stream: false }), 'test-key')
+    expect(send.mock.calls[1]![1]).not.toHaveProperty('max_tokens')
+  })
+
   it('隐藏或下线的模型不改选首项，能手动改测映射名', async () => {
     vi.spyOn(api, 'models').mockResolvedValue({ data: [{ id: 'some-alias', displayName: 'Alias' }] })
     vi.spyOn(api, 'rawApiKey').mockResolvedValue({ key: 'test-key' })

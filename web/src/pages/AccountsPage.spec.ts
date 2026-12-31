@@ -1,8 +1,8 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
-import { NButton, NDataTable, NInput, NModal, NPagination, NSelect, type DialogOptions } from 'naive-ui'
+import { NButton, NDataTable, NInput, NModal, NPagination, NSelect, NSwitch, type DialogOptions } from 'naive-ui'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, type Account, type Platform } from '@/services/api'
+import { api, type Account, type MagpieUsage, type Platform } from '@/services/api'
 import AccountsPage from './AccountsPage.vue'
 
 const message = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
@@ -20,6 +20,18 @@ const accounts: Account[] = ['a', 'b', 'c'].map(id => ({
   id, pluginKey: `plugin-${id}`, platform: `platform-${id}`, label: `账号 ${id}`,
   enabled: true, credentialKind: 'apiKey', credential: {},
 }))
+const usageWindow = (name: string, display: string, amount: number, limit: number) => ({
+  name, used: 0, resetsAt: '2099-01-01T00:00:00Z', resetSecs: 0, display, amount, limit,
+  unit: 'credits', balance: null, runsOutAt: '', runsOut: 0, aside: name !== 'Total credits',
+})
+const usageFixture = (): MagpieUsage => ({
+  plan: 'Free plan', balance: '', error: '', signIn: 'kept', resets: null,
+  windows: [
+    usageWindow('Credits', '0.05 / 500', 0.05, 500),
+    usageWindow('Extra credits', '0 / 157', 0, 157),
+    usageWindow('Total credits', '0.05 / 657', 0.05, 657),
+  ],
+})
 
 beforeEach(() => {
   dialog.warning.mockImplementation((options: DialogOptions) => {
@@ -29,7 +41,7 @@ beforeEach(() => {
 })
 afterEach(() => { view?.unmount(); client?.clear(); vi.restoreAllMocks(); vi.clearAllMocks() })
 
-async function render(initial = accounts, platforms: Platform[] = [], pluginKey?: string) {
+async function render(initial = accounts, platforms: Platform[] = [], pluginKey?: string, usage?: MagpieUsage) {
   let stored = [...initial]
   vi.spyOn(api, 'accounts').mockImplementation(async (params = {}) => {
     const filtered = stored.filter(account => (!params.pluginKey || account.pluginKey === params.pluginKey)
@@ -41,6 +53,9 @@ async function render(initial = accounts, platforms: Platform[] = [], pluginKey?
     return { items: filtered.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: filtered.length, totalPages: Math.ceil(filtered.length / pageSize) }
   })
   vi.spyOn(api, 'platforms').mockResolvedValue(platforms)
+  vi.spyOn(api, 'magpieUsage').mockResolvedValue(usage ?? {
+    plan: '', balance: '', error: '', signIn: '', resets: null, windows: [],
+  })
   vi.spyOn(api, 'deleteAccount').mockImplementation(async (id, pluginKey) => {
     stored = stored.filter(account => account.id !== id || account.pluginKey !== pluginKey)
   })
@@ -59,6 +74,57 @@ const formSelect = (placeholder: string) => view!.findAllComponents(NSelect).fin
 const action = (label: string) => view!.findAllComponents(NButton).find(button => button.text() === label)!
 
 describe('按插件配置账号', () => {
+  it('Magpie 显示登录身份，只提交别名，新增账号走插件登录', async () => {
+    const platform = { ...platformFixture('workbuddy', 'magpie-opencode-workbuddy-auth', ['Custom']), magpie: true }
+    const account = { ...accounts[0], pluginKey: platform.pluginKey, platform: platform.name, label: '开发组', credentialKind: 'Magpie',
+      expiresAt: '2020-01-01T00:00:00Z', credential: { accountId: '测试用户', uid: 'user-1', authType: 'oauth', refreshSupported: true } }
+    const save = vi.spyOn(api, 'saveAccount').mockResolvedValue(account)
+    const page = await render([account], [platform], undefined, usageFixture())
+    expect(page.get('tbody').text()).toContain('Magpie · OAuth')
+    expect(page.get('tbody').text()).toContain('Free plan')
+    expect(page.get('tbody').text()).toContain('总积分 0.05 / 657 积分')
+    expect(api.magpieUsage).toHaveBeenCalledWith(platform.pluginKey, platform.name, account.id, expect.any(AbortSignal))
+    await action('编辑').trigger('click')
+    const identity = document.body.querySelector('.magpie-identity')
+    expect(identity?.textContent).toContain('测试用户')
+    expect(identity?.textContent).toContain('UID user-1')
+    expect(identity?.textContent).toContain('待刷新')
+    expect(identity?.textContent).toContain('账户积分')
+    expect(identity?.textContent).toContain('额外积分')
+    expect(identity?.textContent).toContain('0.05 / 657 积分')
+    const check = vi.spyOn(api, 'checkAccount').mockResolvedValue({ valid: true })
+    await action('检测账号').trigger('click')
+    await flushPromises()
+    expect(check).toHaveBeenCalledWith(account.id)
+    expect(formSelect('先选择平台')).toBeUndefined()
+    page.findAllComponents(NInput).at(-1)!.vm.$emit('update:value', '新别名')
+    await action('保存修改').trigger('click')
+    await flushPromises()
+    expect(save).toHaveBeenCalledWith('workbuddy', { id: account.id, label: '新别名' })
+    await action('编辑').trigger('click')
+    page.getComponent(NSwitch).vm.$emit('update:value', false)
+    await action('保存修改').trigger('click')
+    await flushPromises()
+    expect(save).toHaveBeenLastCalledWith('workbuddy', { id: account.id, label: '开发组', enabled: false })
+
+    const login = vi.spyOn(api, 'magpieLogin')
+      .mockResolvedValueOnce([{ id: 'workbuddy', methods: [{ type: 'oauth', label: '授权' }] }])
+      .mockResolvedValueOnce({ prompt: null })
+      .mockResolvedValueOnce({ session: 'session', generation: 'generation', method: 'auto' })
+      .mockResolvedValueOnce({ linked: true, provider: 'workbuddy', label: '测试用户' })
+    await action('新增账号').trigger('click')
+    await action('前往登录').trigger('click')
+    await flushPromises()
+    await action('登录').trigger('click')
+    await flushPromises()
+    await action('完成授权').trigger('click')
+    await flushPromises()
+    expect(login).toHaveBeenLastCalledWith(platform.pluginKey, expect.objectContaining({ action: 'callback', provider: 'workbuddy' }), expect.any(AbortSignal))
+    expect(message.success).toHaveBeenCalledWith('已关联账号 测试用户')
+    expect(api.accounts).toHaveBeenLastCalledWith(expect.objectContaining({ platform: 'workbuddy' }))
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
   it('只在一个实际平台可用时预选；多平台手动选择，按逐平台声明保存', async () => {
     await render([], [platformFixture('one', 'package', ['OAuth']), platformFixture('two', 'package', ['Cookie']),
       platformFixture('elsewhere', 'other'), platformFixture('off', 'package', [], false)], 'package')

@@ -1,6 +1,6 @@
 # Router2API
 
-.NET 10 模型路由宿主，支持 C# DLL 和 Jint JavaScript 插件，附 Vue 3 管理后台。
+.NET 10 模型路由宿主，支持 C# DLL、Jint JavaScript 和 Magpie 社区提供方及静态页面插件，附 Vue 3 管理后台。
 
 **本仓库只发布宿主，不捆绑提供方插件。** 账号、代理池、重试、公共协议、SSE 生命周期、任务和插件加载由宿主管理；具体上游业务从独立插件仓库安装。
 
@@ -99,6 +99,61 @@ plugins/
 
 不要复制源码、node_modules、账号数据或多个插件混合的 bin 目录。初次安装复制新目录；升级先备份完整旧包，再安排维护窗口替换/重载。管理页可重载单个插件或全部插件。「本次重载结果」逐包显示已加载、失败、已禁用或已移除；失败时会区分旧版仍在服务与没有运行版本。
 
+### Magpie 市场
+
+1. 打开「配置中心 → Magpie 插件运行时」查看 Bun 检测结果。路径留空即可自动查找。Docker 镜像自带 Bun，Windows x64 和 ARM64 在本机找不到 Bun 时，会在首次启用提供方时自动下载官方 Bun 1.4.2，校验 SHA-256 后缓存到宿主程序旁的 `MagpieRuntime` 目录。纯页面插件无需 Bun。
+2. 打开「插件管理 → Magpie 市场」，按来源、类型、名称或平台筛选，勾选「只看未安装」可隐藏已有插件。点击「安装」核对来源、包名和版本。也可上传含原版 `package.json` 和入口文件的单包 ZIP。
+3. 订阅插件启用后，从「插件 → Magpie 订阅」或已安装卡片的「管理订阅」进入统一的 Magpie 订阅管理页：汇总全部订阅插件的平台、账号与积分，可按插件、平台、状态或关键词筛选账号。选择订阅后点击「账号与设置」，按插件声明的方式登录。平台开关来自 `auth.options`，修改后立即生效，保存在 `plugins/.magpie/provider-options.json`。登录后在「模型广场」刷新并测试。测试窗口按模型声明预选端点。WorkBuddy 国内版的 Claude 使用 Messages，其他文本模型和国际版使用 Chat Completions。两站都要求流式请求，宿主会为非流式调用收集上游事件并返回完整 JSON。
+4. 页面插件安装后可从「插件」菜单或卡片的「打开页面」进入。原版「用量速览」按浏览器本地日期读取 Router2API 今天、近 7 天或近 30 天的用量汇总。宿主未统计费用、缓存和 reasoning，相关字段为占位。页面支持读取宿主用量统计（`usage:summary`、`usage:day`）与平台列表（`providers:list`）。带后台入口并声明 `magpie.page` 和字符串选项 `magpie.options.dashboardUrl` 的混合包可选择「仅安装入口页」。WorkBuddy 任务默认打开当前访问主机的 HTTP 4390 端口，本机默认地址为 `http://127.0.0.1:4390/`。实际看板由独立服务提供，若地址不同，可在页面顶部修改并保存，清空后可恢复默认。地址按插件保存在服务端看板转发配置中。声明 `page.service`、网关钩子或上述三项以外权限的页面会显示原因并禁用安装。
+5. WorkBuddy Plus（`magpie-workbuddy-plus`）依赖独立服务生成页面数据。市场将其列为页面，安装后可保存并打开已有的独立看板地址。后台任务、账号同步和排程由外部服务管理。
+6. 版本变化时可在市场更新。已禁用的包更新后仍需手动启用。提供方变更会重新初始化整个 Magpie 提供方集合，校验成功后切换，旧进程等待已有响应结束。前一轮仍在排空时，下一次更新超过宿主排空时限会失败，可稍后重试。Windows 下每一代 Bun 由独立的作业对象管理，强制停止调试时系统会回收该进程树。
+
+需要手动指定时，在配置中心填写宿主本机 `bun.exe` 或 `bun` 的绝对路径，保存后在「插件管理」点「重新加载」。查找顺序为 `Config.json` 的 `Plugins.Magpie.BunPath`、`ROUTER2API_MAGPIE_BUN` 环境变量、宿主缓存、`MagpieRuntime` 目录、宿主程序目录、系统 PATH、`BUN_INSTALL/bin`、用户目录下的 `.bun/bin`。离线 Windows 环境可以预先将对应架构的 `bun.exe` 放入 `MagpieRuntime`。
+
+**独立看板转发**
+
+插件卡片上的「页面已加载」表示入口页已启用。WorkBuddy 任务使用默认地址时，入口页显示 Router2API 所在主机或容器内的 4390 端口监听状态。端口有监听时仍需核对服务身份。配置转发后，在「看板转发」点击「检查连接」可检查独立服务首页是否返回 HTML。
+
+本机 Windows 运行时可直接填写 `http://127.0.0.1:4390/`。Docker 中把独立看板和 Router2API 放在同一个 Docker 网络，只发布 Router2API 的管理端口，填写 Router2API 容器可访问的服务地址（例如 `http://status-panel:8081/`）。以管理员身份打开「插件 → 看板转发」，选择已启用的独立看板插件，点击「配置转发」，填写服务地址并保存。服务端立即应用配置，插件入口页每 3 秒检查一次变更；停用转发后恢复浏览器直连。
+
+配置转发后，在「看板转发」或插件入口页点击「查看看板」会在当前页面通过 Router2API 代理打开独立看板，不另开页面，浏览器无需直连看板端口，也不需要为看板额外映射 Docker 端口。代理入口使用绑定管理员会话的短期令牌：退出登录、停用转发、修改地址或关闭插件后，已打开的入口随即失效。代理支持 GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS、同服务的相对路径 `fetch`/XHR、SSE 流式响应和文件下载，并移除 Cookie、Authorization、Origin 等敏感请求头。重定向不跟随（需填写最终地址），WebSocket 与依赖上游自身 Cookie 的独立登录暂不支持。
+
+「开启监测」默认关闭。开启后由 Router2API 宿主每 30 秒检查一次看板，即使关闭浏览器也会继续。插件卡片展示最近一次结果，「监测日志」按插件和 `dashboard.monitor` 事件筛选，记录首次检查、状态变化和停止监测。暂停监测保留转发，停用转发会同时关闭监测。监测只读取首页响应头或检查已知端口的监听状态，独立服务需自行运行。
+
+也可在挂载的 `volumes/Config/Config.json` 中将以下配置合并进 `Plugins.Magpie`，键为插件 ID（插件页地址中 `/plugins/` 后的部分）。
+
+```json
+{
+  "Dashboards": {
+    "magpie-page-status": "http://status-panel:8081/",
+    "magpie-page-metrics": "http://metrics:8082/ui/"
+  },
+  "DashboardMonitoring": {
+    "magpie-page-status": true
+  }
+}
+```
+
+Compose 的 `router2api.environment` 支持 `ROUTER2API_Plugins__Magpie__Dashboards__magpie-page-status: "http://status-panel:8081/"`。页面保存到 `Config.json` 的配置优先于环境变量，停用时保存空值以覆盖同名环境变量。
+
+旧版插件页内嵌的只读看板仍校验管理员登录状态，退出后再次读取会被拒绝；它只支持 HTML、页面引用的脚本、ES 模块、样式、图片及同服务的 `fetch` GET 请求，单次响应上限 8 MiB，首页与静态资源合计最多 96 个、16 MiB。需要写操作、SSE 或完整交互时请使用上述「查看看板」代理入口。
+
+**市场来源**
+
+- 「Magpie 社区」读取社区目录和 dist 发行索引，按版本下载并核对 SHA-512。Magpie 已撤回或暂停新装的社区包仅向已有用户展示。[社区目录](https://github.com/magpie-community/plugins/blob/main/registry.json) · [发行索引](https://github.com/magpie-community/plugins/blob/dist/index.json)
+- 第三方插件读取 Magpie 的 tagged 目录，按包名排除与社区重复的条目，按目录中的安装方式分为 npm 和 GitHub 两个来源。订阅、中间件（含请求钩子）、隐私、Agent、工具、页面六类按筛选结果实时计数。最热按 Magpie 使用设备数排序，同数时按 GitHub 星数和名称排序。[第三方目录](https://usemagpie.ai/api/plugins/tagged) · [热度数据](https://usemagpie.ai/api/plugins/stats)
+- 「从 npm 安装」支持公开包名、作用域包名及精确版本，例如 `@magpie-community/page-usage@0.1.3`。省略版本时解析 latest，确认后按该版本和 SHA-512 安装。
+- 「从 GitHub 安装」接受 `owner/repo` 和 GitHub 仓库网址。仓库根目录须包含可直接加载的插件和 package.json，按确认时的提交安装。具体兼容性取决于包内入口和依赖。
+- 「管理来源」可以添加多个市场。填写 GitHub 仓库时采用社区相同的 main 和 dist 分支布局。也可填写 HTTPS 的 registry.json 地址，按需附上 index.json 地址。发行索引中 file 为相对于索引的 `tgz/*.tgz` 路径。省略发行索引时按目录包名查找 npm。自定义来源及安装记录保存在 `plugins/.subscription/subscriptions.json`，移除来源会保留已安装插件。
+
+所有启用的 Magpie 提供方共享一个 Bun 进程和宿主系统权限。只安装可信的自包含提供方包，运行时关闭自动安装依赖。依赖桌面应用、额外 CLI 或本机浏览器的登录方式需要对应环境。中间件、隐私、Agent、工具及依赖本地服务的页面仅供浏览，安装前会检查发行包声明的类型与权限。
+
+Router2API 在业务数据库的 `accounts` 表中以 `Magpie` 类型明文保存完整授权对象，包含插件扩展字段。请限制数据库及备份的访问权限。Bun 以宿主账号 ID 区分账号，登录和刷新由插件完成，宿主确认保存后才更新运行时缓存。账号页展示身份摘要、授权到期时间和密钥尾号，可检测、停用或重新授权。删除账号会清除该行及运行时绑定，卸载插件会保留数据库中的账号。模型请求使用宿主选择的代理，登录和模型发现由 Magpie 自行联网。
+
+升级后首次加载提供方时，宿主按旧账号的 `magpieAccount` 引用读取 `plugins/.magpie/plugin-auth.json`，逐条迁移已关联的账号并保留别名和原 ID。旧文件保留为升级前的回滚副本，后续授权和删除只更新数据库。旧登录记录缺失时，请在账号页重新授权。旧版无后缀账号键（如 `workbuddy`）与新的 `workbuddy#<id>` 指向同一 UID 时，会在下一次重载投影时自动清理重复条目。
+
+运行时脚本取自 Magpie `cb4ad12`，经 Astra-Gate 引入，RPC 客户端改编自 Astra-Gate。两份 MIT 许可随 [运行时文件](src/Router.Host/Plugins/Magpie/Runtime/) 分发。宿主测试检测到本机 Bun 时会验证真实 Bun 子进程和离线提供方。
+
 ### 上传本地插件 ZIP
 
 插件管理页点击「上传插件 ZIP」，选择文件后点击「上传、覆盖并加载」。支持 C# 和 JS 的两种单插件包结构：
@@ -111,15 +166,15 @@ plugins/
 ```
 
 插件 ID 取自 JS 清单或 C# 程序集的 `PlatformAdapter.PluginKey`，不依赖 ZIP 文件名；C# 可不带 `plugin.json`，允许附带依赖 DLL。上传和订阅更新都在替换目录前预检单插件包，即使目标已禁用也不跳过。预检只解析 JS 清单、资源和入口语法或读取 C# 程序集元数据，不执行插件；订阅包还须与发行索引的 ID、运行时和版本一致。
-同 ID 包会**完整替换**（不会保留旧包残余文件），并且只重新加载该插件；原来禁用的插件也会启用。不触碰账号数据库或其他插件。校验/加载失败会恢复旧文件和旧状态；插件自身启动过程中对外部系统产生的副作用不能回滚。
+同 ID 上传包会**完整替换**并启用，C#、Jint 和 Magpie 静态页面单独重载，Magpie 提供方切换共享进程。校验或加载失败会恢复旧文件和旧状态，插件自身启动过程中对外部系统产生的副作用不能回滚。
 本地覆盖订阅插件后会解除该插件的发行版关联，仓库订阅保留。如需恢复仓库更新，请从订阅仓库重新安装。
 
 上传上限 100 MiB，解压上限 300 MiB、2000 个条目；拒绝路径穿越、链接和重复路径。管理接口为 `POST /api/admin/plugins/upload`，使用 multipart `file` 字段，沿用管理员会话、Origin 和 CSRF 校验。反向代理的请求体大小限制也需允许所上传的文件。
 **上传即允许执行插件代码，只安装可信来源的插件。** 上传验证不等于安全沙箱。
 
-插件管理页现可添加公开 GitHub 仓库（例如 `NNNNolan/Rouer-Plugins-js` 或 `NNNNolan/Rouer-Plugins-Csharp`），选择 Release 版本和其中的部分插件下载安装；“插件更新”页签可逐项选择要更新的已订阅插件。订阅记录保存于运行目录的 `plugins/.subscription/subscriptions.json`，不进数据库。插件卡片展示简介、运行状态，并提供启用、禁用和删除操作。发行索引格式见 [插件发行索引](sdk/PLUGIN-RELEASES.md)。手工安装方式仍可用于没有发行索引的插件；C# 手工包的描述优先读取包内 `plugin.json`，再读取 DLL 的程序集描述，最后尝试入口类型的 XML 文档摘要。JS 手工包读取 `plugin.json` 的 `description`。
+插件管理页现可添加公开 GitHub 仓库（例如 `NNNNolan/Rouer-Plugins-js` 或 `NNNNolan/Rouer-Plugins-Csharp`），选择 Release 版本和其中的部分插件下载安装；“插件更新”页签可逐项选择要更新的已订阅插件。订阅记录保存于运行目录的 `plugins/.subscription/subscriptions.json`，不进数据库。插件卡片展示简介、运行状态，支持拖动排序（顺序保存在 `Config.json` 的 `Plugins.Order`），并提供启用、禁用和删除操作。发行索引格式见 [插件发行索引](sdk/PLUGIN-RELEASES.md)。手工安装方式仍可用于没有发行索引的插件；C# 手工包的描述优先读取包内 `plugin.json`，再读取 DLL 的程序集描述，最后尝试入口类型的 XML 文档摘要。JS 手工包读取 `plugin.json` 的 `description`。
 
-禁用插件后，对应的桌面和移动端导航菜单同步隐藏，重新启用并加载成功后恢复；没有主页面的插件不生成菜单，仍可从“插件管理”中启用或禁用。
+禁用插件后，对应的桌面和移动端导航菜单同步隐藏，重新启用并加载成功后恢复；没有主页面的插件不生成菜单，仍可从“插件管理”中启用或禁用。纯提供方订阅插件不逐个占用插件菜单，统一进入「Magpie 订阅」管理。
 
 运行中的插件卡片提供「配置账号」入口，只列出该插件的账号和平台。新建账号只可选择实际启用的平台；表单按平台声明展示凭证类型，旧插件未声明时仍可手选，不会预填一个不存在的平台。
 

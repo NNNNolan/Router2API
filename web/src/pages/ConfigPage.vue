@@ -11,6 +11,7 @@ const saving = ref(false)
 const refreshingProtocols = ref(false)
 const protocolsUpdatedAt = ref('')
 const form = reactive({
+  bunPath: '',
   theme: 'minimal' as AppearanceTheme,
   adminEnabled: true,
   sessionLifetimeHours: 12,
@@ -27,6 +28,7 @@ const form = reactive({
 
 watch(() => query.data.value, value => {
   if (!value) return
+  form.bunPath = value.magpie?.bunPath ?? ''
   form.theme = value.appearance.theme
   form.adminEnabled = value.auth.adminEnabled
   form.sessionLifetimeHours = value.auth.sessionLifetimeHours
@@ -44,6 +46,7 @@ async function save() {
   saving.value = true
   try {
     const saved = await api.saveConfig({
+      magpie: form.bunPath.trim() === query.data.value?.magpie?.bunPath ? undefined : { bunPath: form.bunPath.trim() },
       appearance: { theme: form.theme },
       auth: {
         enabled: form.adminEnabled,
@@ -161,6 +164,17 @@ async function refreshProtocols() {
           <p class="field-help">Redis 保存代理策略、账号冷却、插件短期缓存和任务锁。</p>
         </NCard>
 
+        <NCard title="Magpie 插件运行时" :bordered="false" class="settings-card config-card">
+          <template #header-extra><span class="config-kicker">BUN</span></template>
+          <NFormItem label="Bun 可执行文件路径">
+            <NInput v-model:value="form.bunPath" clearable placeholder="留空自动查找 Bun" :input-props="{ 'aria-label': 'Bun 可执行文件路径' }" />
+          </NFormItem>
+          <p v-if="query.data.value?.magpie?.resolvedPath" class="field-help bun-path">已找到 <code>{{ query.data.value.magpie.resolvedPath }}</code></p>
+          <p v-else-if="query.data.value?.magpie?.downloadVersion" class="field-help">首次启用提供方时将自动下载并校验 Bun {{ query.data.value.magpie.downloadVersion }}。</p>
+          <NAlert v-else-if="query.data.value?.magpie?.error" type="warning">{{ query.data.value.magpie.error }}</NAlert>
+          <p class="field-help">Windows 可指定 bun.exe 的完整路径，Docker 默认使用内置 Bun。保存后在「插件管理」重新加载即可切换。</p>
+        </NCard>
+
         <NCard title="模型协议目录" :bordered="false" class="settings-card config-card">
           <template #header-extra><span class="config-kicker">PROTOCOLS</span></template>
           <p class="field-help">宿主启动时自动加载，每 30 分钟更新一次；也可以在这里立即获取并刷新协议。</p>
@@ -169,9 +183,13 @@ async function refreshProtocols() {
         </NCard>
       </div>
       <div class="config-actions">
-        <span>保存后会立即更新运行态配置；数据库和 Redis 的修改在重启后生效。</span>
+        <span>Bun 路径在重新加载插件后生效，数据库和 Redis 在宿主重启后生效。</span>
         <NButton type="primary" :loading="saving" @click="save">保存配置</NButton>
       </div>
     </NForm>
   </div>
 </template>
+
+<style scoped>
+.bun-path { overflow-wrap: anywhere; }
+</style>

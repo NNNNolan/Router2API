@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, reactive, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
+import { useRoute } from 'vue-router'
 import { NAlert, NButton, NCard, NDataTable, NDatePicker, NEmpty, NIcon, NInput, NModal, NPagination, NSelect, NSpin, NTag } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import { BugOutline, RefreshOutline } from '@vicons/ionicons5'
@@ -17,7 +18,12 @@ const defaultTimeRange = (): TimeRange => {
 const page = ref(1)
 const pageSize = ref<20 | 50 | 100>(20)
 const timeRange = ref<TimeRange | null>(defaultTimeRange())
-const filter = reactive({ platform: '', taskName: '', level: '', eventType: '', keyword: '' })
+const route = useRoute()
+const filter = reactive({ pluginKey: '', platform: '', taskName: '', level: '', eventType: '', keyword: '' })
+watch(() => route.query, query => {
+  filter.pluginKey = typeof query.plugin === 'string' ? query.plugin : ''
+  filter.eventType = typeof query.eventType === 'string' ? query.eventType : ''
+}, { immediate: true })
 const query = useQuery({
   queryKey: computed(() => ['plugin-logs', page.value, pageSize.value, timeRange.value?.[0] ?? null, timeRange.value?.[1] ?? null, { ...filter }]),
   queryFn: () => api.pluginLogs({
@@ -29,7 +35,7 @@ const query = useQuery({
   }),
 })
 
-watch(() => [timeRange.value?.[0], timeRange.value?.[1], filter.platform, filter.taskName, filter.level, filter.eventType, filter.keyword], () => { page.value = 1 })
+watch([timeRange, filter], () => { page.value = 1 })
 function resetTimeRange() { timeRange.value = defaultTimeRange() }
 const rows = computed(() => query.data.value?.items ?? [])
 const selectedLog = ref<PluginLog | null>(null)
@@ -78,6 +84,7 @@ const columns: DataTableColumns<PluginLog> = [
         </div>
         <div class="filter-row">
           <NDatePicker v-model:value="timeRange" type="datetimerange" clearable format="yyyy-MM-dd HH:mm" start-placeholder="开始时间" end-placeholder="结束时间" />
+          <NInput v-model:value="filter.pluginKey" clearable placeholder="插件 ID" />
           <NInput v-model:value="filter.platform" clearable placeholder="平台" />
           <NInput v-model:value="filter.taskName" clearable placeholder="任务名称" />
           <NSelect v-model:value="filter.level" clearable :options="levelOptions" placeholder="日志级别" />

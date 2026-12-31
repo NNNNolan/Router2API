@@ -8,6 +8,29 @@ public static class PluginReleaseEndpoints
 {
     public static void Map(WebApplication app)
     {
+        var magpie = app.MapGroup("/api/admin/magpie");
+        magpie.MapGet("/sources", (PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.SourcesAsync(token)));
+        magpie.MapPost("/sources", (MagpieSourceInput input, PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.AddSourceAsync(input, token)));
+        magpie.MapDelete("/sources/{id}", (string id, PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.RemoveSourceAsync(id, token)));
+        magpie.MapGet("/market", (string source, PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.MagpieMarketAsync(source, token)));
+        magpie.MapGet("/stats", (PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.MagpieStatsAsync(token)));
+        magpie.MapPost("/resolve", (MagpieSelection request, PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.ResolveMagpieAsync(request, token)));
+        magpie.MapPost("/install", (MagpieSelection request, PluginReleaseService service, CancellationToken token)
+            => Execute(() => service.InstallMagpieAsync(request, token)));
+        app.MapPost("/api/admin/magpie/{id}/login", (string id, MagpieLogin request, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.MagpieLoginAsync(id, request, token)))
+            .WithMetadata(new RequestSizeLimitAttribute(65536));
+        app.MapGet("/api/admin/magpie/{id}/usage", (string id, string provider, string accountId, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.MagpieUsageAsync(id, provider, accountId, token)));
+        app.MapPut("/api/admin/magpie/{id}/option", (string id, MagpieOption request, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.SetMagpieOptionAsync(id, request, token)))
+            .WithMetadata(new RequestSizeLimitAttribute(4096));
         app.MapPost("/api/admin/plugins/upload", UploadAsync)
             .WithMetadata(new RequestSizeLimitAttribute(PluginReleaseService.MaxArchiveBytes + 1024 * 1024));
         app.MapGet("/api/admin/plugin-repositories", async (PluginReleaseService service, CancellationToken token)
@@ -79,7 +102,9 @@ public static class PluginReleaseEndpoints
         catch (InvalidDataException exception) { return Results.BadRequest(new { error = exception.Message }); }
         catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (HttpRequestException exception)
-        { return Results.Json(new { error = "GitHub request failed: " + exception.Message }, statusCode: 502); }
+        { return Results.Json(new { error = "插件源请求失败，检查网络连接后重试。", status = exception.StatusCode }, statusCode: 502); }
+        catch (OperationCanceledException)
+        { return Results.Json(new { error = "插件操作超时或已取消。" }, statusCode: 504); }
     }
 
     public sealed record RepositoryRequest(string Owner, string Repo);

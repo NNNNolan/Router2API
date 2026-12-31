@@ -8,6 +8,7 @@ import ConfigPage from './ConfigPage.vue'
 const message = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 vi.mock('naive-ui', async importOriginal => ({ ...await importOriginal<typeof import('naive-ui')>(), useMessage: () => message }))
 const initial: ConfigSnapshot = {
+  magpie: { bunPath: '', resolvedPath: '/usr/local/bin/bun', downloadVersion: null, error: null },
   configPath: 'test/config.json', fileExists: true, source: 'test', appearance: { theme: 'default', colorMode: 'light' },
   auth: { adminEnabled: true, sessionLifetimeHours: 12, administratorCount: 1, apiKeyEnabled: true, apiKeyPreview: '********', apiKeyConfigured: true },
   database: { path: 'test.db', logPath: 'test.logs.db' }, redis: { connectionString: '', instanceName: 'test:' },
@@ -44,6 +45,17 @@ it('选择主题后保存到服务器，成功后才更新全局主题', async (
   expect(write).toHaveBeenCalledWith(expect.objectContaining({ database: { path: 'test.db', logPath: 'custom-logs.db' } }))
   expect(client!.getQueryData(['appearance'])).toEqual({ theme: 'minimal', colorMode: 'light' })
   expect(message.success).toHaveBeenCalled()
+})
+
+it('自动检测到的 Bun 路径只用于提示，手动指定才保存覆盖路径', async () => {
+  const write = vi.spyOn(api, 'saveConfig').mockResolvedValue(initial)
+  const page = await render()
+  const path = page.get<HTMLInputElement>('input[aria-label="Bun 可执行文件路径"]')
+  expect(path.element.value).toBe('')
+  expect(page.text()).toContain('/usr/local/bin/bun')
+  await path.setValue('D:\\Apps\\bun.exe')
+  await save()
+  expect(write).toHaveBeenCalledWith(expect.objectContaining({ magpie: { bunPath: 'D:\\Apps\\bun.exe' } }))
 })
 
 it('保存失败保留编辑选择和已生效的主题，并显示错误', async () => {

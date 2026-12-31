@@ -15,6 +15,62 @@ namespace Router.Tests;
 public sealed class AppearanceConfigurationTests
 {
     [TestMethod]
+    public async Task MagpieDashboardEditsReloadImmediatelyAndProtectOtherSettings()
+    {
+        const string key = "magpie-page-example";
+        var path = TestPath();
+        File.WriteAllText(path, """{"plugins":{"magpie":{"Dashboards":{"magpie-page-other":"http://other/"}}}}""");
+        using var services = CreateServices(path);
+        var config = services.GetRequiredService<ConfigFileService>();
+        var current = services.GetRequiredService<IConfiguration>();
+        var update = new ConfigUpdateRequest { Dashboard = new(key, "http://panel:8081/", "") };
+        await config.SaveAsync(update);
+        var address = DashboardSettings.Destination(current, key);
+        address.Should().Be("http://panel:8081/");
+        DashboardSettings.Monitoring(current, key).Should().BeFalse();
+        await config.SaveAsync(new() { Dashboard = new(key, null, DashboardSettings.Revision(address), true) });
+        DashboardSettings.Monitoring(current, key).Should().BeTrue();
+        DashboardSettings.Destination(current, key).Should().Be(address);
+        using (var reopened = CreateServices(path))
+            DashboardSettings.Monitoring(reopened.GetRequiredService<IConfiguration>(), key).Should().BeTrue();
+        Func<Task> stale = () => config.SaveAsync(update);
+        await stale.Should().ThrowAsync<InvalidOperationException>();
+        await config.SaveAsync(new() { Dashboard = new(key, "", DashboardSettings.Revision(address)) });
+        DashboardSettings.Destination(current, key).Should().BeNull();
+        using var restarted = CreateServices(path);
+        var reloaded = restarted.GetRequiredService<IConfiguration>();
+        DashboardSettings.Destination(reloaded, key).Should().BeNull();
+        DashboardSettings.Monitoring(reloaded, key).Should().BeFalse();
+        DashboardSettings.Destination(reloaded, "magpie-page-other").Should().Be("http://other/");
+    }
+
+    [TestMethod]
+    public async Task MagpieBunPathPersistsAndCanReturnToAutomaticDiscovery()
+    {
+        var path = TestPath();
+        var directory = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(path)!, Guid.NewGuid().ToString("N")));
+        var bun = Path.Combine(directory.FullName, OperatingSystem.IsWindows() ? "bun.exe" : "bun");
+        File.WriteAllText(path, "{\"Plugins\":{\"Execution\":{\"DrainTimeout\":\"00:00:05\"}}}");
+        using var services = CreateServices(path);
+        var config = services.GetRequiredService<ConfigFileService>();
+        config.Get().Magpie.BunPath.Should().BeEmpty();
+        Func<Task> invalid = () => config.SaveAsync(new() { Magpie = new(bun) });
+        await invalid.Should().ThrowAsync<ArgumentException>();
+        File.WriteAllText(bun, "");
+        var saved = await config.SaveAsync(new() { Magpie = new(bun) });
+        saved.Magpie.ResolvedPath.Should().Be(bun);
+        await config.SaveAsync(new() { Appearance = new() { Theme = "minimal" } });
+        using var restarted = CreateServices(path);
+        var reloaded = restarted.GetRequiredService<ConfigFileService>();
+        reloaded.Get().Magpie.BunPath.Should().Be(bun);
+        File.Delete(bun);
+        reloaded.Get().Magpie.Error.Should().Contain("找不到");
+        var cleared = await reloaded.SaveAsync(new() { Magpie = new("") });
+        cleared.Magpie.BunPath.Should().BeEmpty();
+        JsonNode.Parse(File.ReadAllText(path))!["Plugins"]!["Execution"]!["DrainTimeout"]!.ToString().Should().Be("00:00:05");
+    }
+
+    [TestMethod]
     public async Task ThemePersistsAcrossReloadAndUnrelatedUpdates()
     {
         var path = TestPath();
@@ -38,6 +94,35 @@ public sealed class AppearanceConfigurationTests
         (await reloaded.SaveAsync(new() { Appearance = new() { Theme = "minimal" } })).Appearance.Theme.Should().Be("minimal");
         reloaded.Get().Appearance.ColorMode.Should().Be("dark");
         (await reloaded.SaveAsync(new() { Appearance = new() { ColorMode = "light" } })).Appearance.Should().Be(new ConfigAppearanceSnapshot("minimal", "light"));
+    }
+
+    [TestMethod]
+    public async Task PluginOrderPersistsDeduplicatesAndRejectsInvalidKeys()
+    {
+        var path = TestPath();
+        File.WriteAllText(path, """{"Plugins":{"Execution":{"DrainTimeout":"00:00:05"}}}""");
+        using (var services = CreateServices(path))
+        {
+            var config = services.GetRequiredService<ConfigFileService>();
+            var current = services.GetRequiredService<IConfiguration>();
+            await config.SaveAsync(new() { PluginOrder = new(["alpha", "alpha", "beta"]) });
+            ConfigFileService.ReadPluginOrder(current).Should().Equal("alpha", "beta");
+            var original = File.ReadAllText(path);
+            Func<Task> invalid = () => config.SaveAsync(new() { PluginOrder = new(["Bad/Key"]) });
+            await invalid.Should().ThrowAsync<ArgumentException>();
+            File.ReadAllText(path).Should().Be(original);
+        }
+        using (var restarted = CreateServices(path))
+        {
+            var reloaded = restarted.GetRequiredService<ConfigFileService>();
+            var current = restarted.GetRequiredService<IConfiguration>();
+            ConfigFileService.ReadPluginOrder(current).Should().Equal("alpha", "beta");
+            await reloaded.SaveAsync(new() { PluginOrder = new([]) });
+            ConfigFileService.ReadPluginOrder(current).Should().BeEmpty();
+        }
+        var document = JsonNode.Parse(File.ReadAllText(path))!;
+        document["Plugins"]!["Order"]!.AsArray().Should().BeEmpty();
+        document["Plugins"]!["Execution"]!["DrainTimeout"]!.GetValue<string>().Should().Be("00:00:05");
     }
 
     [TestMethod]

@@ -744,6 +744,16 @@ public sealed record PluginDescriptor(
     public string Runtime { get; init; } = "dotnet";
     /// <summary>插件作者提供的简短说明。</summary>
     public string? Description { get; init; }
+    /// <summary>Magpie 插件是否声明独立看板入口。</summary>
+    public bool HasDashboard { get; init; }
+    /// <summary>Magpie 插件是否提供可嵌入的真实页面。</summary>
+    public bool HasRealPage { get; init; }
+    /// <summary>Magpie 插件是否需要宿主启动 Bun 后台。</summary>
+    public bool RequiresBackend { get; init; }
+    /// <summary>Magpie 插件是否只有外部看板占位入口。</summary>
+    public bool PageOnly { get; init; }
+    /// <summary>Magpie 插件是否提供模型提供方。</summary>
+    public bool HasProviders { get; init; }
 }
 /// <summary>表示公开契约类型 PluginHttpContext。</summary>
 

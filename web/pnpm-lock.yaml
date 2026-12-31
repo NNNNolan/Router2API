@@ -124,6 +124,9 @@ importers:
       echarts:
         specifier: ^6.1.0
         version: 6.1.0
+      es-module-lexer:
+        specifier: 2.3.2
+        version: 2.3.2
       marked:
         specifier: ^18.0.13
         version: 18.0.13

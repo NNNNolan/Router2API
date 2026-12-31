@@ -1,5 +1,7 @@
 using System.IO.Compression;
 using System.Net;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.ResponseCompression;
@@ -74,9 +76,39 @@ builder.Services.AddSingleton<RouterPipeline>();
 builder.Services.AddSingleton<PluginCatalog>();
 builder.Services.AddSingleton<IPluginCatalog>(sp => sp.GetRequiredService<PluginCatalog>());
 builder.Services.AddSingleton<PluginReleaseService>();
+builder.Services.AddHttpClient("MagpieDashboard", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(20);
+    client.MaxResponseContentBufferSize = 8 * 1024 * 1024;
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    AllowAutoRedirect = false,
+    UseCookies = false,
+    UseProxy = false,
+    AutomaticDecompression = DecompressionMethods.All
+});
+builder.Services.AddHttpClient("MagpieDashboardProxy", client =>
+{
+    client.Timeout = Timeout.InfiniteTimeSpan;
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,
+    UseCookies = false,
+    UseProxy = false,
+    AutomaticDecompression = DecompressionMethods.All,
+    ConnectTimeout = TimeSpan.FromSeconds(10)
+});
+builder.Services.AddHttpClient("MagpieMarket").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    AllowAutoRedirect = false,
+    UseCookies = false
+});
 builder.Services.AddSingleton<PluginTaskRunner>();
 builder.Services.AddSingleton<IPluginTaskInvoker>(sp => sp.GetRequiredService<PluginTaskRunner>());
 builder.Services.AddHostedService<PluginScheduledTaskHostedService>();
+builder.Services.AddSingleton<DashboardMonitor>();
+builder.Services.AddSingleton<DashboardProxyGrants>();
+builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<DashboardMonitor>());
 builder.Services.AddHostedService<LogCleanupHostedService>();
 builder.Services.AddLogMigration();
 builder.Services.AddHostedService<ModelMetadataWarmupHostedService>();
@@ -96,9 +128,7 @@ var app = builder.Build();
 app.Services.GetRequiredService<IConfigFileService>().EnsureCreated();
 app.Services.GetRequiredService<AdminAuthService>().MigratePlaintextPasswords();
 app.Services.GetRequiredService<DatabaseInitializer>().Initialize();
-
 var catalog = app.Services.GetRequiredService<PluginCatalog>();
-await catalog.ReloadAsync(null);
 
 app.Use((context, next) =>
 {
@@ -125,6 +155,7 @@ if (hasFrontend)
 
 ApiEndpoints.Map(app);
 PluginReleaseEndpoints.Map(app);
+MagpieMcp.Map(app);
 catalog.MapEndpoints(app);
 
 if (hasFrontend)
@@ -136,6 +167,24 @@ if (hasFrontend)
     });
 }
 
-app.Run();
+await using (app)
+{
+    await app.StartAsync();
+    catalog.SetMagpieAddress(ResolveMagpieAddress(app));
+    await catalog.ReloadAsync(null);
+    await app.WaitForShutdownAsync();
+}
+
+static string? ResolveMagpieAddress(WebApplication app)
+{
+    var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
+    foreach (var value in addresses ?? [])
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) continue;
+        var host = uri.Host is "0.0.0.0" or "::" or "[::]" or "*" or "+" or "" ? "127.0.0.1" : uri.Host;
+        return $"{host}:{uri.Port}";
+    }
+    return null;
+}
 
 public partial class Program;

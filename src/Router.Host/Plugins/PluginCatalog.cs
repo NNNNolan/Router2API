@@ -19,7 +19,7 @@ namespace Router.Host.Plugins;
 internal sealed record PluginReloadResult(string PluginKey, string Outcome, string? ActiveVersion, string? Reason);
 
 /// <summary>发现、激活、排空并卸载可回收插件。</summary>
-public sealed class PluginCatalog(
+public sealed partial class PluginCatalog(
     IPlatformRegistry platforms,
     IModelCatalog modelCatalog,
     IPluginHostFactory hostFactory,
@@ -28,11 +28,14 @@ public sealed class PluginCatalog(
     ApiKeyService apiKeys,
     IPluginLogSink pluginLogs,
     ILogger<PluginCatalog> logger,
-    IOptions<PluginExecutionOptions> executionOptions) : IPluginCatalog, IAsyncDisposable
+    IOptions<PluginExecutionOptions> executionOptions,
+    IConfiguration? configuration = null,
+    IAccountService? accounts = null) : IPluginCatalog, IAsyncDisposable
 {
     private const int MaxPluginRequestBodyBytes = 1_048_576;
     private readonly PluginExecutionOptions _execution = executionOptions.Value;
-    private readonly IPluginPackageLoader[] _loaders = [new JintPackageLoader(hostFactory), new DotNetPackageLoader(hostFactory)];
+    private readonly IAccountService? _accounts = accounts;
+    private readonly IPluginPackageLoader[] _loaders = [new JintPackageLoader(hostFactory), new Magpie.MagpiePageLoader(), new DotNetPackageLoader(hostFactory)];
     private readonly ConcurrentDictionary<string, RuntimePlugin> _plugins = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadLock = new(1, 1);
     private readonly string _pluginRoot = Path.Combine(AppContext.BaseDirectory, "plugins");
@@ -41,6 +44,7 @@ public sealed class PluginCatalog(
     private string SubscriptionRoot => Path.Combine(_pluginRoot, ".subscription");
     private int _endpointsMapped;
     private int _stagingInitialized;
+    private bool _disposed;
 
     public IReadOnlyList<PluginDescriptor> All
         => _plugins.Values
@@ -52,7 +56,12 @@ public sealed class PluginCatalog(
         => _plugins.TryGetValue(pluginKey, out var plugin) ? plugin.ToDescriptor() : null;
 
     public PluginMainPage? GetMainPage(string pluginKey)
-        => _plugins.TryGetValue(pluginKey, out var plugin) ? plugin.MainPage : null;
+        => _plugins.TryGetValue(pluginKey, out var plugin) && plugin.Package?.MagpiePage is null ? plugin.MainPage : null;
+
+    internal Magpie.MagpiePage? GetMagpiePage(string pluginKey)
+        => _plugins.TryGetValue(pluginKey, out var plugin) && plugin.Descriptor.State == "Active" ? plugin.Package?.MagpiePage : null;
+
+    internal static bool IsMagpiePlatform(IPlatformTerminal terminal) => terminal is TrackedTerminal { IsMagpie: true };
 
     internal static IReadOnlyList<string> GetDeclaredCredentialKinds(IPlatformTerminal terminal) => terminal switch
     {
@@ -66,13 +75,18 @@ public sealed class PluginCatalog(
     {
         var pluginKey = entry.Id;
         if (!SafePluginKey(pluginKey)) throw new ArgumentException("Invalid plugin key.", nameof(entry));
-        await _reloadLock.WaitAsync(cancellationToken);
+        await EnterCatalogAsync(cancellationToken);
         try
         {
+            if (entry.Runtime == "magpie-page") Magpie.MagpieManifest.RemoveHostEntries(packageDirectory);
             Directory.CreateDirectory(_pluginRoot);
+            CleanStaleStagingOnStartup();
             var target = Path.Combine(_pluginRoot, pluginKey);
             var backup = Path.Combine(_pluginRoot, ".backup", pluginKey + "-" + Guid.NewGuid().ToString("N"));
             var previous = _plugins.TryGetValue(pluginKey, out var old) ? old : null;
+            if (previous is not null && previous.Descriptor.Runtime != entry.Runtime &&
+                (previous.Descriptor.Runtime is "magpie" or "magpie-page" || entry.Runtime is "magpie" or "magpie-page"))
+                throw new InvalidOperationException("该插件 ID 已属于其他运行时。");
             var previousDescriptor = previous?.Descriptor;
             var disabledMarker = Path.Combine(DisabledPluginRoot, pluginKey + ".disabled");
             var wasDisabled = File.Exists(disabledMarker);
@@ -81,11 +95,11 @@ public sealed class PluginCatalog(
             if (Directory.Exists(target))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-                Directory.Move(target, backup);
+                await MovePackageAsync(target, backup, cancellationToken);
             }
             try
             {
-                Directory.Move(packageDirectory, target);
+                await MovePackageAsync(packageDirectory, target, cancellationToken);
                 if (savedDisabledMarker is not null) File.Delete(disabledMarker);
                 if (wasDisabled && !activate)
                 {
@@ -111,7 +125,7 @@ public sealed class PluginCatalog(
             catch
             {
                 if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
-                if (Directory.Exists(backup)) Directory.Move(backup, target);
+                if (Directory.Exists(backup)) await MovePackageAsync(backup, target, CancellationToken.None);
                 if (savedDisabledMarker is not null)
                     await File.WriteAllTextAsync(disabledMarker, savedDisabledMarker, CancellationToken.None);
                 if (previous is null) _plugins.TryRemove(pluginKey, out _);
@@ -128,6 +142,8 @@ public sealed class PluginCatalog(
                 }
                 throw;
             }
+            if (IsMagpiePackageDirectory(target))
+                await WriteMagpieProjectionAsync(null, cancellationToken);
             try { if (Directory.Exists(backup)) Directory.Delete(backup, recursive: true); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             { logger.LogWarning(exception, "failed to delete plugin backup path={Path}", backup); }
@@ -135,17 +151,37 @@ public sealed class PluginCatalog(
         finally { _reloadLock.Release(); }
     }
 
+    private static async Task MovePackageAsync(string source, string target, CancellationToken token)
+    {
+        // Windows 上新解压的文件可能仍被短暂占用。仅在移动尚未发生时重试，持续占用则交给调用方回滚。
+        for (var attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                Directory.Move(source, target);
+                return;
+            }
+            catch (IOException e) when (OperatingSystem.IsWindows() && attempt < 4 && (e.HResult & 0xffff) is 5 or 32
+                && Directory.Exists(source) && !Directory.Exists(target))
+            {
+                await Task.Delay(25 << attempt, token);
+            }
+        }
+    }
+
     public async Task<bool> RemovePackageAsync(string pluginKey, CancellationToken cancellationToken)
     {
         if (!SafePluginKey(pluginKey)) return false;
-        await _reloadLock.WaitAsync(cancellationToken);
+        await EnterCatalogAsync(cancellationToken);
         try
         {
             var directory = Path.Combine(_pluginRoot, pluginKey);
             if (!Directory.Exists(directory)) return false;
+            var magpie = IsMagpiePackageDirectory(directory);
             var removed = Path.Combine(_pluginRoot, ".removed", pluginKey + "-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.GetDirectoryName(removed)!);
-            Directory.Move(directory, removed);
+            await MovePackageAsync(directory, removed, cancellationToken);
             try
             {
                 if (_plugins.TryGetValue(pluginKey, out var plugin)
@@ -154,10 +190,11 @@ public sealed class PluginCatalog(
                 if (File.Exists(Path.Combine(DisabledPluginRoot, pluginKey + ".disabled")))
                     File.Delete(Path.Combine(DisabledPluginRoot, pluginKey + ".disabled"));
                 _plugins.TryRemove(pluginKey, out _);
+                if (magpie) await WriteMagpieProjectionAsync(null, cancellationToken);
             }
             catch
             {
-                Directory.Move(removed, directory);
+                await MovePackageAsync(removed, directory, CancellationToken.None);
                 throw;
             }
             try { Directory.Delete(removed, recursive: true); }
@@ -168,7 +205,7 @@ public sealed class PluginCatalog(
         finally { _reloadLock.Release(); }
     }
 
-    private static bool SafePluginKey(string value)
+    internal static bool SafePluginKey(string value)
         => !string.IsNullOrEmpty(value) && value.Length <= 64
             && value[0] is >= 'a' and <= 'z' or >= '0' and <= '9'
             && value.All(character => character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_' or '.');
@@ -178,14 +215,15 @@ public sealed class PluginCatalog(
         bool enabled,
         CancellationToken cancellationToken = default)
     {
-        await _reloadLock.WaitAsync(cancellationToken);
+        await EnterCatalogAsync(cancellationToken);
         try
         {
             if (!_plugins.TryGetValue(pluginKey, out var plugin)) return null;
 
-            var pluginName = plugin.Descriptor.Name;
+            var pluginName = plugin.Descriptor.PluginKey;
             var sourceDirectory = Path.Combine(_pluginRoot, pluginName);
             if (!Directory.Exists(sourceDirectory)) return null;
+            var magpie = IsMagpiePackageDirectory(sourceDirectory);
 
             var disabledMarker = Path.Combine(DisabledPluginRoot, pluginName + ".disabled");
             if (enabled)
@@ -193,6 +231,7 @@ public sealed class PluginCatalog(
                 if (plugin.Descriptor.State == "Active")
                 {
                     File.Delete(disabledMarker);
+                    if (magpie) await WriteMagpieProjectionAsync(null, cancellationToken);
                     return plugin.ToDescriptor();
                 }
 
@@ -200,22 +239,31 @@ public sealed class PluginCatalog(
                 if (_plugins.TryGetValue(pluginName, out var loaded)
                     && loaded.Descriptor.State == "Active")
                     File.Delete(disabledMarker);
+                if (magpie) await WriteMagpieProjectionAsync(null, cancellationToken);
                 return _plugins.TryGetValue(pluginName, out loaded) ? loaded.ToDescriptor() : null;
             }
 
             Directory.CreateDirectory(DisabledPluginRoot);
             await File.WriteAllTextAsync(disabledMarker, pluginName, cancellationToken);
-            if (plugin.Descriptor.State == "Active"
-                && !await DrainAndUnloadAsync(plugin, cancellationToken))
+            try
+            {
+                if (plugin.Descriptor.State == "Active" && !await DrainAndUnloadAsync(plugin, cancellationToken))
+                {
+                    File.Delete(disabledMarker);
+                    return plugin.ToDescriptor();
+                }
+            }
+            catch
             {
                 File.Delete(disabledMarker);
-                return plugin.ToDescriptor();
+                throw;
             }
 
             var descriptor = plugin.Descriptor with { State = "Disabled", DirectoryPath = sourceDirectory };
             var disabledPlugin = CreateDisabledRuntime(descriptor);
             _plugins[pluginName] = disabledPlugin;
             await File.WriteAllTextAsync(disabledMarker, JsonSerializer.Serialize(descriptor), cancellationToken);
+            if (magpie) await WriteMagpieProjectionAsync(null, cancellationToken);
             return disabledPlugin.ToDescriptor();
         }
         finally
@@ -236,7 +284,7 @@ public sealed class PluginCatalog(
                 ? current.Descriptor.Version : null;
             results.Add(new PluginReloadResult(key, outcome, activeVersion, reason));
         }
-        await _reloadLock.WaitAsync(cancellationToken);
+        await EnterCatalogAsync(cancellationToken);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -244,13 +292,15 @@ public sealed class PluginCatalog(
             EnsureSubscriptionDirectory();
             CleanStaleStagingOnStartup();
 
-            var sourceDirectories = Directory.EnumerateDirectories(_pluginRoot)
-                .Where(path => !Path.GetFileName(path).StartsWith('.'))
-                .ToArray();
+            var sourceDirectories = await NormalizeMagpieDirectoriesAsync(
+                Directory.EnumerateDirectories(_pluginRoot)
+                    .Where(path => !Path.GetFileName(path).StartsWith('.'))
+                    .ToArray(), cancellationToken);
             var installedNames = sourceDirectories
                 .Select(Path.GetFileName)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+            var magpie = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             foreach (var sourceDirectory in sourceDirectories)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -268,6 +318,11 @@ public sealed class PluginCatalog(
                         continue;
                     }
 
+                    if (IsMagpie(pluginName, sourceDirectory))
+                    {
+                        magpie[pluginName] = sourceDirectory;
+                        continue;
+                    }
                     var reason = await LoadDirectoryAsync(pluginName, sourceDirectory, cancellationToken);
                     Record(pluginName, reason is null ? "loaded" : "failed", reason);
                 }
@@ -285,6 +340,11 @@ public sealed class PluginCatalog(
                     || installedNames.Contains(pluginName))
                     continue;
 
+                if (plugin.Descriptor is { Runtime: "magpie", State: "Active" })
+                {
+                    magpie[pluginName] = null;
+                    continue;
+                }
                 if (!await DrainAndUnloadAsync(plugin, cancellationToken))
                 {
                     Record(pluginName, "failed", DrainFailure);
@@ -293,6 +353,17 @@ public sealed class PluginCatalog(
                 _plugins.TryRemove(pluginName, out _);
                 Record(pluginName, "removed");
                 logger.LogInformation("plugin removed name={PluginName}", pluginName);
+            }
+            if (magpie.Count > 0)
+            {
+                var error = await SwitchMagpieAsync(magpie, cancellationToken);
+                foreach (var (id, path) in magpie)
+                    Record(id, error is not null ? "failed" : path is null ? "removed" : "loaded", error);
+            }
+            else if (Directory.Exists(_pluginRoot) && Directory.EnumerateDirectories(_pluginRoot)
+                         .Any(path => !Path.GetFileName(path).StartsWith('.') && IsMagpiePackageDirectory(path)))
+            {
+                await WriteMagpieProjectionAsync(null, cancellationToken);
             }
             return results;
         }
@@ -340,6 +411,101 @@ public sealed class PluginCatalog(
         _plugins[pluginName] = CreateDisabledRuntime(disabledDescriptor);
         var disabledMarker = Path.Combine(DisabledPluginRoot, pluginName + ".disabled");
         await File.WriteAllTextAsync(disabledMarker, JsonSerializer.Serialize(disabledDescriptor), cancellationToken);
+    }
+
+    private async Task<string[]> NormalizeMagpieDirectoriesAsync(
+        string[] sourceDirectories,
+        CancellationToken cancellationToken)
+    {
+        var inspected = new Dictionary<string, (string Name, PluginReleaseEntry Entry)>(StringComparer.Ordinal);
+        var canonical = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var directory in sourceDirectories)
+        {
+            if (!IsMagpiePackageDirectory(directory)) continue;
+            try
+            {
+                var entry = PluginReleaseService.InspectMagpie(directory, out _);
+                var currentName = Path.GetFileName(directory);
+                inspected.Add(directory, (currentName, entry));
+                if (entry.Id.Equals(currentName, StringComparison.OrdinalIgnoreCase))
+                    canonical[entry.Id] = directory;
+            }
+            catch (InvalidDataException) { }
+        }
+
+        var normalized = new List<string>(sourceDirectories.Length);
+        foreach (var directory in sourceDirectories)
+        {
+            if (!inspected.TryGetValue(directory, out var item))
+            {
+                normalized.Add(directory);
+                continue;
+            }
+            if (item.Entry.Id.Equals(item.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized.Add(directory);
+                continue;
+            }
+            if (canonical.TryGetValue(item.Entry.Id, out var existing) && Directory.Exists(existing))
+            {
+                RemoveLegacyMagpieDuplicate(directory, item.Name, item.Entry.Id);
+                continue;
+            }
+            var migrated = Path.Combine(_pluginRoot, item.Entry.Id);
+            if (Directory.Exists(migrated))
+            {
+                logger.LogWarning("legacy Magpie plugin directory cannot migrate because canonical path exists from={Old} to={New}",
+                    item.Name, item.Entry.Id);
+                normalized.Add(directory);
+                continue;
+            }
+            normalized.Add(await MigrateMagpieDirectoryAsync(directory, item.Name, item.Entry, migrated, cancellationToken));
+            canonical[item.Entry.Id] = migrated;
+        }
+        return normalized.ToArray();
+    }
+
+    private async Task<string> MigrateMagpieDirectoryAsync(
+        string directory,
+        string currentName,
+        PluginReleaseEntry entry,
+        string migrated,
+        CancellationToken cancellationToken)
+    {
+        var marker = Path.Combine(DisabledPluginRoot, currentName + ".disabled");
+        var canonicalMarker = Path.Combine(DisabledPluginRoot, entry.Id + ".disabled");
+        var wasDisabled = File.Exists(marker) || File.Exists(canonicalMarker);
+        PluginDescriptor? saved = null;
+        foreach (var path in new[] { canonicalMarker, marker })
+        {
+            if (!File.Exists(path)) continue;
+            try { saved ??= JsonSerializer.Deserialize<PluginDescriptor>(await File.ReadAllTextAsync(path, cancellationToken)); }
+            catch (JsonException) { }
+        }
+        if (File.Exists(marker)) File.Delete(marker);
+        Directory.Move(directory, migrated);
+        if (wasDisabled)
+        {
+            Directory.CreateDirectory(DisabledPluginRoot);
+            var descriptor = (saved ?? new PluginDescriptor(entry.Id, entry.Name, entry.Version, "Disabled", migrated,
+                DateTimeOffset.UtcNow, 0) { Runtime = entry.Runtime }) with
+            {
+                PluginKey = entry.Id,
+                DirectoryPath = migrated
+            };
+            await File.WriteAllTextAsync(canonicalMarker, JsonSerializer.Serialize(descriptor), cancellationToken);
+        }
+        logger.LogInformation("migrated Magpie plugin directory from={Old} to={New}", currentName, entry.Id);
+        return migrated;
+    }
+
+    private void RemoveLegacyMagpieDuplicate(string directory, string currentName, string canonicalId)
+    {
+        var marker = Path.Combine(DisabledPluginRoot, currentName + ".disabled");
+        Directory.Delete(directory, recursive: true);
+        if (File.Exists(marker)) File.Delete(marker);
+        logger.LogInformation("removed duplicate legacy Magpie plugin directory from={Old} canonical={New}",
+            currentName, canonicalId);
     }
 
     private static RuntimePlugin CreateDisabledRuntime(PluginDescriptor descriptor)
@@ -522,17 +688,36 @@ public sealed class PluginCatalog(
         }
     }
 
+    private async Task EnterCatalogAsync(CancellationToken token)
+    {
+        await _reloadLock.WaitAsync(token);
+        if (!_disposed) return;
+        _reloadLock.Release();
+        throw new ObjectDisposedException(nameof(PluginCatalog));
+    }
+
     public async ValueTask DisposeAsync()
     {
-        foreach (var plugin in _plugins.Values)
-            await DrainAndUnloadAsync(plugin, CancellationToken.None);
-        _reloadLock.Dispose();
+        await _reloadLock.WaitAsync();
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            await StopMagpieAsync();
+            foreach (var plugin in _plugins.Values)
+                await DrainAndUnloadAsync(plugin, CancellationToken.None);
+        }
+        finally { _reloadLock.Release(); }
     }
 
     private const string DrainFailure = "旧版任务或请求未能在限时内结束，请稍后重试。";
 
     private async Task<string?> LoadDirectoryAsync(string pluginName, string sourceDirectory, CancellationToken cancellationToken)
     {
+        if (IsMagpie(pluginName, sourceDirectory))
+            return await SwitchMagpieAsync(new() { [pluginName] = sourceDirectory }, cancellationToken);
+        if (_plugins.TryGetValue(pluginName, out var current) && current.Descriptor.Runtime == "magpie")
+            return "请先移除已有的 Magpie 插件再更换运行时。";
         var loader = _loaders.FirstOrDefault(item => item.CanLoad(sourceDirectory, pluginName));
         if (loader is null)
         {
@@ -721,6 +906,8 @@ public sealed class PluginCatalog(
 
     private async Task<bool> DrainAndUnloadAsync(RuntimePlugin plugin, CancellationToken cancellationToken)
     {
+        if (plugin.Descriptor is { Runtime: "magpie", State: "Active" })
+            return await SwitchMagpieAsync(new() { [plugin.Descriptor.PluginKey] = null }, cancellationToken) is null;
         plugin.Descriptor = plugin.Descriptor with { State = "Draining" };
         foreach (var terminal in plugin.Terminals)
             terminal.BeginDrain();
@@ -826,14 +1013,25 @@ public sealed class PluginCatalog(
         public PluginDescriptor ToDescriptor()
         {
             lock (_endpointGate)
+            {
+                var page = MainPage;
+                var magpiePage = Package?.MagpiePage;
+                // 仅纯提供方插件由管理后台提供原生账号页；带页面或看板入口的包使用自己的入口。
+                var subscription = Descriptor is { Runtime: "magpie", State: "Active" } && page is null &&
+                    magpiePage is null && Platforms.Count > 0;
                 return Descriptor with
                 {
                     InFlight = Terminals.Sum(terminal => terminal.InFlight) + _endpointInFlight + (Package?.JobInFlight ?? 0),
                     // 停用标记可能保留旧页面元数据，菜单应以当前可用页面为准。
-                    HasMainPage = MainPage is not null,
-                    MainPageTitle = MainPage?.Title,
-                    MainPageVersion = MainPage?.Version
+                    HasMainPage = page is not null || magpiePage is not null || subscription,
+                    MainPageTitle = page?.Title ?? magpiePage?.ExternalTitle ?? (subscription ? Descriptor.Name : null),
+                    MainPageVersion = subscription || magpiePage is not null ? Descriptor.Version : page?.Version,
+                    HasDashboard = magpiePage?.HasDashboard ?? Descriptor.HasDashboard,
+                    HasRealPage = magpiePage?.HasRealPage ?? Descriptor.HasRealPage,
+                    RequiresBackend = magpiePage?.RequiresBackend ?? Descriptor.RequiresBackend,
+                    PageOnly = magpiePage?.PageOnly ?? Descriptor.PageOnly
                 };
+            }
         }
     }
 
@@ -849,6 +1047,7 @@ public sealed class PluginCatalog(
         private readonly IReadOnlyList<ScheduledTaskRegistration> _scheduledTasks = scheduledTasks;
 
         public IReadOnlyList<string> CredentialKinds { get; } = GetDeclaredCredentialKinds(inner);
+        public bool IsMagpie => _inner is Magpie.MagpiePlatformTerminal;
 
         public int InFlight => Volatile.Read(ref _inFlight);
 

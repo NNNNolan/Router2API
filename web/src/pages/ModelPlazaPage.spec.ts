@@ -14,6 +14,7 @@ const models: ModelPlazaModel[] = Array.from({ length: 30 }, (_, index) => ({
   id: `${index < 25 ? 'proxy' : 'other'}/model-${index}`,
   displayName: index === 29 ? 'DeepSeek-R1' : `CustomModel-${index}`,
   platform: index < 25 ? 'proxy' : 'other', platformName: index < 25 ? '代理平台' : '另一平台',
+  isFree: false,
   contextWindow: 128000, inputLimit: 64000, outputLimit: 8000,
   supportsReasoning: true, reasoningLevels: ['high', 'low'], reasoningTokenLimit: null,
 }))
@@ -122,5 +123,19 @@ describe('模型广场查询与操作', () => {
     expect(writeText).toHaveBeenCalledWith(example.id)
     expect(card.getComponent(RouterLinkStub).props('to')).toEqual({ name: 'test', query: { model: example.id } })
     expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('为提供方声明免费的模型显示免费标记，普通模型不显示', async () => {
+    const paid = { ...models[0]!, id: 'proxy/paid', displayName: 'Paid Model' }
+    const free = { ...models[0]!, id: 'proxy/free', displayName: 'Free Model', isFree: true }
+    vi.spyOn(api, 'modelPlaza').mockResolvedValue({
+      updatedAt: '', source: 'test', models: [paid, free],
+      platformResults: [{ platform: 'proxy', modelCount: 2, error: null }],
+    })
+    const page = render()
+    await vi.waitFor(() => expect(page.findAll('article')).toHaveLength(2))
+    const cards = page.findAll('article')
+    expect(cards[0]!.text()).not.toContain('免费')
+    expect(cards[1]!.text()).toContain('免费')
   })
 })

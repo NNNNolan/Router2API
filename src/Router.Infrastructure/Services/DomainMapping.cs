@@ -12,7 +12,7 @@ internal static class DomainMapping
             Id = entity.Id,
             PluginKey = entity.PluginKey,
             Platform = entity.Platform,
-            Credential = CredentialCodec.Decode(entity.CredentialKind, entity.CredentialJson),
+            Credential = CredentialCodec.Decode(entity.CredentialKind, entity.CredentialJson, entity.Id),
             CredentialVersion = entity.CredentialVersion,
             ExpiresAt = entity.ExpiresAtUtc.HasValue
                 ? new DateTimeOffset(entity.ExpiresAtUtc.Value, TimeSpan.Zero)
@@ -204,12 +204,14 @@ internal static class CredentialCodec
                 password = basic.Password
             })),
             CookieCredential cookie => (credential.Kind.ToString(), JsonSerializer.Serialize(new { cookie.Cookie })),
+            MagpieCredential magpie => (credential.Kind.ToString(), magpie.Auth.GetRawText()),
             CustomCredential custom => (credential.Kind.ToString(), JsonSerializer.Serialize(custom.Fields)),
             _ => (credential.Kind.ToString(), "{}")
         };
 
-    public static Credential Decode(string kind, string json)
+    public static Credential Decode(string kind, string json, string accountId = "")
     {
+        if (NameEquals(kind, "magpie")) return new MagpieCredential(accountId, JsonSerializer.Deserialize<JsonElement>(json));
         try
         {
             using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);

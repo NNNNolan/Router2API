@@ -25,12 +25,8 @@ public sealed partial class PluginReleaseService
             var package = Path.Combine(work, "package");
             using (var zip = ZipFile.OpenRead(archivePath))
                 await ExtractPackageAsync(zip, package, UploadPrefix(zip), token);
-            var state = await ReadStateAsync(token);
-            var entry = await InstallPreparedPackageAsync(package, null, token);
-            // 本地包替换后不再冒充原 GitHub 发行版；保留已订阅仓库本身。
-            if (state.Installations.RemoveAll(item => item.PluginId.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)) > 0)
-                await WriteStateAsync(state, token);
-            return catalog.Get(entry.Id)!;
+            var entry = await InspectPackageAsync(package, token);
+            return await InstallUnsubscribedAsync(entry, package, true, token);
         }
         finally
         {
@@ -39,10 +35,23 @@ public sealed partial class PluginReleaseService
         }
     }
 
+    private async Task<PluginDescriptor> InstallUnsubscribedAsync(PluginReleaseEntry entry, string package, bool activate,
+        CancellationToken token, MagpieOrigin? origin = null)
+    {
+        var state = await ReadStateAsync(token);
+        await catalog.InstallPackageAsync(entry, package, token, activate);
+        // 本地或市场覆盖后解除 GitHub 发行版关联，保留仓库订阅。
+        var changed = state.MagpieInstallations.Remove(entry.Id);
+        if (origin is not null) state.MagpieInstallations[entry.Id] = origin;
+        if (state.Installations.RemoveAll(item => item.PluginId.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)) > 0 || changed || origin is not null)
+            await WriteStateAsync(state, CancellationToken.None);
+        return catalog.Get(entry.Id)!;
+    }
+
     internal static string UploadPrefix(ZipArchive zip)
     {
         var files = zip.Entries.Where(entry => !entry.FullName.EndsWith('/')).Select(entry => entry.FullName).ToArray();
-        if (files.Any(path => !path.Contains('/') && (path == "plugin.json" || path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))))
+        if (files.Any(path => !path.Contains('/') && (path is "plugin.json" or "package.json" || path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))))
             return "";
         var folders = files.Select(path => path.Split('/')[0]).Distinct(StringComparer.Ordinal).ToArray();
         if (folders.Length != 1 || files.Any(path => !path.Contains('/')))
@@ -50,13 +59,12 @@ public sealed partial class PluginReleaseService
         return folders[0] + "/";
     }
 
-    internal async Task<PluginReleaseEntry> InstallPreparedPackageAsync(string package, PluginReleaseEntry? release, CancellationToken token)
+    internal async Task InstallPreparedPackageAsync(string package, PluginReleaseEntry release, CancellationToken token)
     {
         var actual = await InspectPackageAsync(package, token);
-        if (release is not null && (release.Id != actual.Id || release.Runtime != actual.Runtime || !MatchesVersion(release, actual)))
+        if (release.Id != actual.Id || release.Runtime != actual.Runtime || !MatchesVersion(release, actual))
             throw new InvalidDataException("Plugin id, runtime or version does not match the release index.");
-        await catalog.InstallPackageAsync(release is null ? actual : release with { Version = actual.Version }, package, token, activate: release is null);
-        return actual;
+        await catalog.InstallPackageAsync(release with { Version = actual.Version }, package, token);
     }
 
     private static bool MatchesVersion(PluginReleaseEntry release, PluginReleaseEntry actual)
@@ -73,6 +81,9 @@ public sealed partial class PluginReleaseService
         if (Directory.EnumerateFiles(package, "plugin.json", SearchOption.AllDirectories)
             .Any(path => path != manifestPath))
             throw new InvalidDataException("Nested plugin packages are not supported; upload one plugin at a time.");
+        if (!File.Exists(manifestPath) && File.Exists(Path.Combine(package, "package.json")) &&
+            !Directory.EnumerateFiles(package, "*.dll").Any())
+            return InspectMagpie(package, out _);
         if (File.Exists(manifestPath))
         {
             if (new FileInfo(manifestPath).Length > 64 * 1024)
