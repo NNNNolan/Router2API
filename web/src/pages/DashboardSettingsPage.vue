@@ -41,7 +41,7 @@ async function save(row: DashboardMapping, change: DashboardEdit) {
 
 <template>
   <section class="dashboard-settings">
-    <PageHeader title="看板转发" description="管理员可通过 Router2API 访问宿主或容器网络内的看板，无需向浏览器暴露内部端口。独立服务需自行运行，开启监测后由宿主每 30 秒检查一次。">
+    <PageHeader title="看板转发" description="管理员可通过 Router2API 访问宿主或容器网络内的看板，无需向浏览器暴露内部端口。未填写地址时使用插件的默认端口，开启监测后由宿主每 30 秒检查一次。">
       <template #actions>
         <NButton secondary :loading="query.isFetching.value" :disabled="!!saving" @click="edit(); query.refetch()">
           <template #icon><NIcon :component="RefreshOutline" /></template>刷新
@@ -63,10 +63,10 @@ async function save(row: DashboardMapping, change: DashboardEdit) {
             <small v-if="row.name">{{ row.pluginKey }}</small>
           </div>
           <span class="mode">
-            {{ !row.name ? '插件未启用' : row.invalid ? '地址无效' : row.address ? '已配置转发' : '浏览器直连' }}
+            {{ !row.name ? '插件未启用' : row.invalid ? '地址无效' : row.address ? '已配置转发' : row.defaultPort ? '默认端口' : '浏览器直连' }}
           </span>
           <div class="actions" v-if="!editing">
-            <RouterLink v-if="row.name && row.address && !row.invalid" :to="{ name: 'dashboard-proxy', params: { pluginKey: row.pluginKey } }">
+            <RouterLink v-if="row.name && (row.address || row.defaultPort) && !row.invalid" :to="{ name: 'dashboard-proxy', params: { pluginKey: row.pluginKey } }">
               查看看板 <NIcon :component="OpenOutline" />
             </RouterLink>
             <NButton v-if="row.name" secondary :disabled="!!saving" @click="edit(row)">{{ row.revision ? '修改地址' : '配置转发' }}</NButton>
@@ -88,6 +88,7 @@ async function save(row: DashboardMapping, change: DashboardEdit) {
         </form>
         <div v-else-if="row.address || row.defaultPort || row.monitoring" class="connection">
           <code v-if="row.address">{{ row.address }}</code>
+          <code v-else-if="row.defaultPort">http://127.0.0.1:{{ row.defaultPort }}/</code>
           <DashboardStatus v-if="row.name && !row.invalid && (row.address || row.defaultPort)" :plugin-key="row.pluginKey" :mapping="row" />
           <small v-else-if="row.monitoring">监测已挂起，请启用插件并检查地址。</small>
           <div class="actions">

@@ -73,7 +73,7 @@ internal sealed class MagpieHost(
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(data, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var env = new Dictionary<string, string>();
-        foreach (var key in new[] { "PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG", "TZ", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA" })
+        foreach (var key in new[] { "PATH", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LANG", "TZ", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA" })
             if (Environment.GetEnvironmentVariable(key) is { } value) env[key] = value;
         env["MAGPIE_CONFIG_DIR"] = data;
         env["WB_CONFIG_DIR"] = data;
@@ -200,6 +200,16 @@ internal sealed class MagpieHost(
     {
         var client = await ClientAsync(token);
         return await client.CallAsync("usage", new JsonObject
+        {
+            ["provider"] = platform,
+            ["account"] = MagpieAccounts.Key(platform, accountId)
+        }, token);
+    }
+
+    internal async Task<JsonNode?> CheckinAsync(string platform, string accountId, CancellationToken token)
+    {
+        var client = await ClientAsync(token);
+        return await client.CallAsync("checkin", new JsonObject
         {
             ["provider"] = platform,
             ["account"] = MagpieAccounts.Key(platform, accountId)

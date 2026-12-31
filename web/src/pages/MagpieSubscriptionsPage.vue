@@ -6,7 +6,7 @@ import {
   ChevronDownOutline, ChevronUpOutline, ExtensionPuzzleOutline, KeyOutline, LayersOutline,
   PeopleOutline, PersonOutline, RefreshOutline, WalletOutline,
 } from '@vicons/ionicons5'
-import { api, type Account, type MagpieUsage, type PluginDescriptor } from '@/services/api'
+import { api, type Account, type MagpieCheckinProvider, type MagpieCheckinRecord, type MagpieUsage, type PluginDescriptor } from '@/services/api'
 import {
   magpieAccountUsable, magpieTotalWindow, magpieUsageKey, magpieUsageLabel, magpieUsagePercent, magpieUsageText,
 } from '@/services/magpieUsage'
@@ -19,6 +19,7 @@ const queryClient = useQueryClient()
 const pluginsQuery = useQuery({ queryKey: ['plugins'], queryFn: api.plugins })
 const platformsQuery = useQuery({ queryKey: ['platforms'], queryFn: api.platforms })
 const pluginOrderQuery = useQuery({ queryKey: ['plugin-order'], queryFn: api.pluginOrder, retry: false })
+const checkinsQuery = useQuery({ queryKey: ['magpie-checkins'], queryFn: api.magpieCheckins, staleTime: 30_000, retry: false })
 const selectedPlugin = ref(props.initialPlugin ?? '')
 const platformFilter = ref('')
 const stateFilter = ref('')
@@ -31,6 +32,8 @@ const savingEdit = ref(false)
 const checking = ref(false)
 const showUsageDetails = ref(false)
 const usageOverrides = ref<Record<string, boolean>>({})
+const checkinSaving = ref<Record<string, boolean>>({})
+const checkinRunning = ref<Record<string, boolean>>({})
 
 const allPlugins = computed(() => pluginsQuery.data.value ?? [])
 const pluginOrder = computed(() => pluginOrderQuery.data.value?.keys ?? [])
@@ -75,6 +78,16 @@ const accountsError = computed(() => accountQueries.value.some(query => query.is
 const activePluginKeys = computed(() => new Set(subscriptions.value
   .filter(plugin => plugin.state === 'Active')
   .map(plugin => plugin.pluginKey)))
+const checkinProviders = computed(() => {
+  const ranks = new Map(pluginOrder.value.map((key, index) => [key, index]))
+  return (checkinsQuery.data.value?.providers ?? [])
+    .filter(row => activePluginKeys.value.has(row.pluginKey) && (!selectedPlugin.value || row.pluginKey === selectedPlugin.value))
+    .sort((left, right) => {
+      const order = (ranks.get(left.pluginKey) ?? 999) - (ranks.get(right.pluginKey) ?? 999)
+      return order || left.name.localeCompare(right.name, 'zh-CN')
+    })
+})
+const checkinToday = computed(() => checkinsQuery.data.value?.today ?? '')
 const usageAccounts = computed(() => accounts.value
   .filter(account => magpieAccountUsable(account) && activePluginKeys.value.has(account.pluginKey)))
 const usageQueries = useQueries({
@@ -209,7 +222,8 @@ const filteredAccounts = computed(() => {
     })
 })
 const refreshing = computed(() => pluginsQuery.isFetching.value || platformsQuery.isFetching.value ||
-  accountQueries.value.some(query => query.isFetching) || usageQueries.value.some(query => query.isFetching))
+  checkinsQuery.isFetching.value || accountQueries.value.some(query => query.isFetching) ||
+  usageQueries.value.some(query => query.isFetching))
 const editModalOpen = computed({
   get: () => Boolean(editingAccount.value),
   set: value => { if (!value) editingAccount.value = null },
@@ -284,6 +298,100 @@ function accountStatus(account: Account): 'enabled' | 'cooling' | 'disabled' {
   if (account.state === 'Cooling') return 'cooling'
   if (account.state === 'Disabled' || !account.enabled) return 'disabled'
   return 'enabled'
+}
+function checkinKey(row: MagpieCheckinProvider) { return row.pluginKey + ':' + row.provider }
+function checkinOutcomeLabel(outcome: string) {
+  const labels: Record<string, string> = {
+    claimed: '已领取', done: '今日已签', ineligible: '不符合', inactive: '未开启', captcha: '需验证码', failed: '失败',
+  }
+  return labels[outcome] ?? (outcome || '未签到')
+}
+function checkinRecordFor(account: Account) {
+  const row = (checkinsQuery.data.value?.providers ?? [])
+    .find(item => item.pluginKey === account.pluginKey && item.provider === account.platform)
+  return row?.accounts.find(item => item.accountId === account.id)?.record ?? null
+}
+function checkinSummaryText(row: MagpieCheckinProvider) {
+  if (!row.accounts.length) return '无可用账号'
+  const records = row.accounts
+    .map(item => item.record)
+    .filter((record): record is MagpieCheckinRecord => Boolean(record && record.day === checkinToday.value))
+  if (!records.length) {
+    const latest = row.accounts
+      .map(item => item.record)
+      .filter((record): record is MagpieCheckinRecord => Boolean(record && record.day))
+      .sort((left, right) => (right.at || right.day).localeCompare(left.at || left.day))[0]
+    return latest ? `上次：${latest.day} ${checkinOutcomeLabel(latest.outcome)}` : '今日未签到'
+  }
+  const claimed = records.filter(record => record.outcome === 'claimed').length
+  const done = records.filter(record => record.outcome === 'done').length
+  const failed = records.filter(record => record.outcome === 'failed').length
+  const other = records.length - claimed - done - failed
+  const credit = records
+    .filter(record => record.outcome === 'claimed' || record.outcome === 'done')
+    .reduce((sum, record) => sum + record.credit, 0)
+  const parts = [
+    claimed ? `已领取 ${claimed}` : '', done ? `已签 ${done}` : '',
+    failed ? `失败 ${failed}` : '', other ? `其他 ${other}` : '',
+  ].filter(Boolean)
+  return `${parts.join(' · ') || '今日未签到'}${credit > 0 ? ` · +${formatUsageNumber(credit)} 积分` : ''}`
+}
+function checkinDetailText(row: MagpieCheckinProvider) {
+  return row.accounts.map(account => {
+    const record = account.record
+    const state = account.enabled === false ? '（自动签到已关闭）' : ''
+    if (!record || !record.day) return `${account.label}${state}：未签到`
+    const credit = record.credit > 0 ? ` +${formatUsageNumber(record.credit)} 积分` : ''
+    return `${account.label}${state}：${record.day} ${checkinOutcomeLabel(record.outcome)}${credit}`
+  }).join('\n')
+}
+function accountCheckinText(account: Account) {
+  const record = checkinRecordFor(account)
+  if (!record || !record.day || record.day !== checkinToday.value) return ''
+  const credit = record.credit > 0 ? ` +${formatUsageNumber(record.credit)}` : ''
+  return `今日签到：${checkinOutcomeLabel(record.outcome)}${credit}`
+}
+function checkinBusy(map: Record<string, boolean>, key: string) { return Boolean(map[key]) }
+async function toggleCheckin(row: MagpieCheckinProvider, value: boolean) {
+  const key = checkinKey(row)
+  if (checkinBusy(checkinSaving.value, key)) return
+  checkinSaving.value = { ...checkinSaving.value, [key]: true }
+  try {
+    const enabled = await api.setMagpieCheckin(row.pluginKey, row.provider, value)
+    message.success(enabled ? '已开启每日自动签到' : '已关闭每日自动签到')
+    await queryClient.invalidateQueries({ queryKey: ['magpie-checkins'] })
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '保存签到设置失败')
+  } finally {
+    const next = { ...checkinSaving.value }
+    delete next[key]
+    checkinSaving.value = next
+  }
+}
+async function runCheckin(row: MagpieCheckinProvider) {
+  const key = checkinKey(row)
+  if (checkinBusy(checkinRunning.value, key)) return
+  checkinRunning.value = { ...checkinRunning.value, [key]: true }
+  try {
+    const result = await api.runMagpieCheckin(row.pluginKey, row.provider)
+    const records = result.results.map(item => item.record)
+    const claimed = records.filter(record => record.outcome === 'claimed').length
+    const done = records.filter(record => record.outcome === 'done').length
+    const failed = records.filter(record => record.outcome === 'failed').length
+    if (!records.length) message.warning('没有可签到账号')
+    else if (failed) message.warning(`签到完成：${claimed} 个已领取，${done} 个今日已签，${failed} 个失败`)
+    else message.success(`签到完成：${claimed} 个已领取，${done} 个今日已签`)
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['magpie-checkins'] }),
+      queryClient.invalidateQueries({ queryKey: ['magpie-usage'] }),
+    ])
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '签到失败')
+  } finally {
+    const next = { ...checkinRunning.value }
+    delete next[key]
+    checkinRunning.value = next
+  }
 }
 function accountStateLabel(account: Account) {
   return { enabled: '已启用', cooling: '冷却', disabled: '已停用' }[accountStatus(account)]
@@ -373,7 +481,7 @@ async function deleteAccount(account: Account) {
 }
 function retryAccounts() { void queryClient.invalidateQueries({ queryKey: ['accounts'] }) }
 async function refreshAll() {
-  await Promise.all([pluginsQuery.refetch(), platformsQuery.refetch(), pluginOrderQuery.refetch()])
+  await Promise.all([pluginsQuery.refetch(), platformsQuery.refetch(), pluginOrderQuery.refetch(), checkinsQuery.refetch()])
   await queryClient.invalidateQueries({ queryKey: ['accounts'] })
   await queryClient.invalidateQueries({ queryKey: ['magpie-usage'] })
 }
@@ -496,6 +604,34 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
       </template>
     </section>
 
+    <section v-if="checkinProviders.length" class="magpie-checkin-section">
+      <div class="magpie-section-heading">
+        <div>
+          <h3>每日签到</h3>
+          <p>宿主每天按设置中的北京时间开始时间（默认 10:00）自动调用插件的 auth.checkin（手动签到不受限）；开关写入 settings.json 的 pluginCheckins（WorkBuddy 同步 workbuddyCheckin），账本写入 plugin-checkin.json。</p>
+        </div>
+      </div>
+      <div class="magpie-checkin-list">
+        <article v-for="row in checkinProviders" :key="checkinKey(row)" class="magpie-checkin-row">
+          <div class="magpie-checkin-main">
+            <strong :title="row.name || platformDisplay(row.provider)">{{ row.name || platformDisplay(row.provider) }}</strong>
+            <span class="magpie-checkin-meta" :title="`${pluginName(row.pluginKey)} · ${row.accounts.length} 个账号`">{{ pluginName(row.pluginKey) }} · {{ row.accounts.length }} 个账号</span>
+          </div>
+          <div class="magpie-checkin-summary" :title="checkinDetailText(row)">{{ checkinSummaryText(row) }}</div>
+          <div class="magpie-checkin-actions">
+            <span class="magpie-checkin-label" title="每日自动签到">自动</span>
+            <NSwitch size="small" :value="row.enabled" :loading="checkinBusy(checkinSaving, checkinKey(row))"
+              :disabled="checkinBusy(checkinSaving, checkinKey(row))"
+              :aria-label="`${row.name || platformDisplay(row.provider)} 每日自动签到`"
+              @update:value="value => toggleCheckin(row, value)" />
+            <NButton size="small" secondary :loading="checkinBusy(checkinRunning, checkinKey(row))"
+              :disabled="!row.accounts.length || checkinBusy(checkinRunning, checkinKey(row))"
+              @click="runCheckin(row)">立即签到</NButton>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <section v-if="subscriptions.length" class="magpie-accounts-section">
       <div class="magpie-accounts-head">
         <div>
@@ -538,6 +674,7 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
                   {{ pluginName(account.pluginKey) }} · v{{ pluginVersion(account.pluginKey) }} · {{ credentialLabel(account) }} · {{ authorizationInfo(account) }}
                   <span v-if="account.credential.uid"> · UID {{ account.credential.uid }}</span>
                   <span v-if="account.credential.hint"> · ····{{ account.credential.hint }}</span>
+                  <span v-if="accountCheckinText(account)"> · {{ accountCheckinText(account) }}</span>
                 </div>
               </div>
             </div>
@@ -654,6 +791,15 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
 .magpie-account-disabled { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; }
 .magpie-identity { display: grid; justify-items: start; gap: 8px; padding: 16px; background: var(--surface-subtle); border-radius: 12px; overflow-wrap: anywhere; }
 .magpie-identity span { color: var(--muted); font-size: 13px; }
+.magpie-checkin-section { display: grid; gap: 8px; min-width: 0; }
+.magpie-checkin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); gap: 8px; min-width: 0; }
+.magpie-checkin-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "main summary actions"; align-items: center; gap: 10px; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+.magpie-checkin-main { display: grid; grid-area: main; gap: 1px; min-width: 0; }
+.magpie-checkin-main strong { overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.magpie-checkin-meta { overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.magpie-checkin-summary { grid-area: summary; min-width: 0; overflow: hidden; color: var(--text-secondary); font-size: 11.5px; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.magpie-checkin-actions { display: flex; grid-area: actions; align-items: center; gap: 6px; white-space: nowrap; }
+.magpie-checkin-label { color: var(--muted); font-size: 11px; }
 @media (max-width: 1180px) {
   .magpie-summary-grid, .magpie-subscription-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .magpie-account-main { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "identity actions" "usage usage"; row-gap: 8px; }
@@ -663,6 +809,8 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
   .magpie-accounts-tools { justify-content: flex-start; }
 }
 @media (max-width: 700px) {
+  .magpie-checkin-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main actions" "summary summary"; gap: 4px 10px; }
+  .magpie-checkin-summary { text-align: left; }
   .magpie-summary-grid, .magpie-subscription-grid { grid-template-columns: 1fr; }
   .magpie-account-main { grid-template-columns: 1fr; grid-template-areas: "identity" "usage" "actions"; }
   .magpie-account-actions { flex-wrap: wrap; }

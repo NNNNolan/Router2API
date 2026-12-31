@@ -28,6 +28,14 @@ public static class PluginReleaseEndpoints
             .WithMetadata(new RequestSizeLimitAttribute(65536));
         app.MapGet("/api/admin/magpie/{id}/usage", (string id, string provider, string accountId, PluginCatalog catalog, CancellationToken token)
             => Execute(() => catalog.MagpieUsageAsync(id, provider, accountId, token)));
+        magpie.MapGet("/checkins", (PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.MagpieCheckinProvidersAsync(token)));
+        app.MapPut("/api/admin/magpie/{id}/checkin", (string id, MagpieCheckinSetting request, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.SetMagpieCheckinAsync(id, request.Provider, request.Enabled, token)))
+            .WithMetadata(new RequestSizeLimitAttribute(4096));
+        app.MapPost("/api/admin/magpie/{id}/checkin", (string id, MagpieCheckinRun request, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.RunMagpieCheckinAsync(id, request.Provider, request.AccountId, token)))
+            .WithMetadata(new RequestSizeLimitAttribute(4096));
         app.MapPut("/api/admin/magpie/{id}/option", (string id, MagpieOption request, PluginCatalog catalog, CancellationToken token)
             => Execute(() => catalog.SetMagpieOptionAsync(id, request, token)))
             .WithMetadata(new RequestSizeLimitAttribute(4096));

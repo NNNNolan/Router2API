@@ -30,11 +30,13 @@ public sealed partial class PluginCatalog(
     ILogger<PluginCatalog> logger,
     IOptions<PluginExecutionOptions> executionOptions,
     IConfiguration? configuration = null,
-    IAccountService? accounts = null) : IPluginCatalog, IAsyncDisposable
+    IAccountService? accounts = null,
+    ITaskLogStore? taskLogs = null) : IPluginCatalog, IAsyncDisposable
 {
     private const int MaxPluginRequestBodyBytes = 1_048_576;
     private readonly PluginExecutionOptions _execution = executionOptions.Value;
     private readonly IAccountService? _accounts = accounts;
+    private readonly ITaskLogStore? _taskLogs = taskLogs;
     private readonly IPluginPackageLoader[] _loaders = [new JintPackageLoader(hostFactory), new Magpie.MagpiePageLoader(), new DotNetPackageLoader(hostFactory)];
     private readonly ConcurrentDictionary<string, RuntimePlugin> _plugins = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadLock = new(1, 1);

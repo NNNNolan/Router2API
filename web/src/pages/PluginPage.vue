@@ -231,7 +231,7 @@ onMounted(() => window.addEventListener('message', onMessage)); onBeforeUnmount(
   <section v-else class="plugin-page-card">
     <div v-if="showDashboard" class="dashboard-bar" :class="{ 'external-dashboard': externalTitle }">
       <strong>{{ externalTitle || '看板' }}</strong>
-      <span v-if="externalTitle">此插件的数据由独立服务提供。请填写已运行的看板地址后查看。</span>
+      <span v-if="externalTitle">{{ dashboardUrl ? '独立看板已就绪，可通过 Router2API 在当前页面打开。' : '此插件的数据由独立服务提供。请填写已运行的看板地址后查看。' }}</span>
       <span v-else>独立看板由插件后台提供，可在当前页面查看。</span>
       <form v-if="editingAddress" @submit.prevent="saveDashboard">
         <NInput v-model:value="addressDraft" clearable placeholder="输入已运行的看板地址，如 https://dashboard.example.com" :input-props="{ 'aria-label': '独立看板地址' }" :disabled="savingDashboard" />
@@ -241,7 +241,7 @@ onMounted(() => window.addEventListener('message', onMessage)); onBeforeUnmount(
         <NButton quaternary :disabled="savingDashboard" @click="cancelDashboard">取消</NButton>
       </form>
       <template v-else>
-        <RouterLink v-if="savedDashboardUrl && !mapping?.invalid" class="dashboard-proxy-link" :to="{ name: 'dashboard-proxy', params: { pluginKey } }">通过 Router2API 查看看板</RouterLink>
+        <RouterLink v-if="dashboardUrl && !mapping?.invalid" class="dashboard-proxy-link" :to="{ name: 'dashboard-proxy', params: { pluginKey } }">通过 Router2API 查看看板</RouterLink>
         <a v-if="dashboardUrl" class="dashboard-link" :href="dashboardUrl" target="_blank" rel="noopener noreferrer">打开看板 ↗ {{ dashboardUrl }}</a>
         <NButton size="small" secondary @click="editDashboard">{{ dashboardUrl ? '修改地址' : '配置地址' }}</NButton>
       </template>

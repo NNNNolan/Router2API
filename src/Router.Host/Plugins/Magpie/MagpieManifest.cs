@@ -15,7 +15,14 @@ internal static class MagpieManifest
 
     internal static bool HasRunnableEntry(string root, JsonObject package)
     {
-        if (package["main"] is not null || package["exports"] is not null) return true;
+        var rootPath = Path.GetFullPath(root);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var path in HostEntryPaths(package))
+        {
+            if (!PluginReleaseService.SafeArchivePath(path)) continue;
+            var full = Path.GetFullPath(Path.Combine(rootPath, path.Replace('/', Path.DirectorySeparatorChar)));
+            if (full.StartsWith(rootPath + Path.DirectorySeparatorChar, comparison) && File.Exists(full)) return true;
+        }
         return IndexFiles.Any(file => File.Exists(Path.Combine(root, file)));
     }
 
@@ -72,7 +79,6 @@ internal static class MagpieManifest
 
     internal static bool NeedsBackend(string root, JsonObject package)
     {
-        if (MagpiePageLoader.UsesExternalDashboard(package["name"]?.ToString())) return false;
         var magpie = package["magpie"] as JsonObject;
         return HasRunnableEntry(root, package) || GatewayPath(root, package) is not null ||
             magpie?["middleware"] is not null || magpie?["agent"] is not null ||
@@ -89,6 +95,7 @@ internal static class MagpieManifest
     internal static int? DefaultPort(JsonObject package) => package["name"]?.ToString() switch
     {
         "magpie-workbuddy-tasks" => 4390,
+        "magpie-workbuddy-plus" => 3439,
         _ => null
     };
 

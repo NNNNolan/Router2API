@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Router.Contracts.Host;
 using Router.Host.Configuration;
+using Router.Host.Plugins.Magpie;
 using Router.Host.Security;
 using Router.Infrastructure.Persistence;
 
@@ -68,6 +69,38 @@ public sealed class AppearanceConfigurationTests
         var cleared = await reloaded.SaveAsync(new() { Magpie = new("") });
         cleared.Magpie.BunPath.Should().BeEmpty();
         JsonNode.Parse(File.ReadAllText(path))!["Plugins"]!["Execution"]!["DrainTimeout"]!.ToString().Should().Be("00:00:05");
+    }
+
+    [TestMethod]
+    public async Task MagpieCheckinStartTimePersistsNormalizesAndValidates()
+    {
+        var path = TestPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var services = CreateServices(path))
+        {
+            var config = services.GetRequiredService<ConfigFileService>();
+            var current = services.GetRequiredService<IConfiguration>();
+            config.Get().Magpie.CheckinStartTime.Should().Be("10:00");
+            var saved = await config.SaveAsync(new() { Magpie = new(CheckinStartTime: "8:30") });
+            saved.Magpie.CheckinStartTime.Should().Be("08:30");
+            current[MagpieCheckinSchedule.ConfigKey].Should().Be("08:30");
+            await config.SaveAsync(new() { Appearance = new() { Theme = "default" } });
+            config.Get().Magpie.CheckinStartTime.Should().Be("08:30");
+            var original = File.ReadAllText(path);
+            Func<Task> invalid = () => config.SaveAsync(new() { Magpie = new(CheckinStartTime: "24:00") });
+            await invalid.Should().ThrowAsync<ArgumentException>();
+            File.ReadAllText(path).Should().Be(original);
+            config.Get().Magpie.CheckinStartTime.Should().Be("08:30");
+        }
+        using (var restarted = CreateServices(path))
+        {
+            var reloaded = restarted.GetRequiredService<ConfigFileService>();
+            reloaded.Get().Magpie.CheckinStartTime.Should().Be("08:30");
+            var cleared = await reloaded.SaveAsync(new() { Magpie = new(CheckinStartTime: "") });
+            cleared.Magpie.CheckinStartTime.Should().Be("10:00");
+        }
+        JsonNode.Parse(File.ReadAllText(path))!["Plugins"]!["Magpie"]!["CheckinStartTime"]!
+            .GetValue<string>().Should().Be("10:00");
     }
 
     [TestMethod]

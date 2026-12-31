@@ -12,6 +12,7 @@ const refreshingProtocols = ref(false)
 const protocolsUpdatedAt = ref('')
 const form = reactive({
   bunPath: '',
+  checkinStartTime: '10:00',
   theme: 'minimal' as AppearanceTheme,
   adminEnabled: true,
   sessionLifetimeHours: 12,
@@ -29,6 +30,7 @@ const form = reactive({
 watch(() => query.data.value, value => {
   if (!value) return
   form.bunPath = value.magpie?.bunPath ?? ''
+  form.checkinStartTime = value.magpie?.checkinStartTime ?? '10:00'
   form.theme = value.appearance.theme
   form.adminEnabled = value.auth.adminEnabled
   form.sessionLifetimeHours = value.auth.sessionLifetimeHours
@@ -45,8 +47,13 @@ watch(() => query.data.value, value => {
 async function save() {
   saving.value = true
   try {
+    const currentMagpie = query.data.value?.magpie
+    const magpie: Record<string, string> = {}
+    if (form.bunPath.trim() !== (currentMagpie?.bunPath ?? '')) magpie.bunPath = form.bunPath.trim()
+    if (form.checkinStartTime.trim() !== (currentMagpie?.checkinStartTime ?? '10:00'))
+      magpie.checkinStartTime = form.checkinStartTime.trim()
     const saved = await api.saveConfig({
-      magpie: form.bunPath.trim() === query.data.value?.magpie?.bunPath ? undefined : { bunPath: form.bunPath.trim() },
+      magpie: Object.keys(magpie).length > 0 ? magpie : undefined,
       appearance: { theme: form.theme },
       auth: {
         enabled: form.adminEnabled,
@@ -169,6 +176,10 @@ async function refreshProtocols() {
           <NFormItem label="Bun 可执行文件路径">
             <NInput v-model:value="form.bunPath" clearable placeholder="留空自动查找 Bun" :input-props="{ 'aria-label': 'Bun 可执行文件路径' }" />
           </NFormItem>
+          <NFormItem label="每日签到开始时间（北京时间）">
+            <NInput v-model:value="form.checkinStartTime" clearable placeholder="HH:mm，默认 10:00" :input-props="{ 'aria-label': 'Magpie 每日签到开始时间（北京时间）' }" />
+          </NFormItem>
+          <p class="field-help">使用 24 小时制 HH:mm，时区为北京时间（UTC+8）。每天到达该时间后的下一轮扫描开始自动签到；留空保存恢复默认 10:00，手动签到不受限制。</p>
           <p v-if="query.data.value?.magpie?.resolvedPath" class="field-help bun-path">已找到 <code>{{ query.data.value.magpie.resolvedPath }}</code></p>
           <p v-else-if="query.data.value?.magpie?.downloadVersion" class="field-help">首次启用提供方时将自动下载并校验 Bun {{ query.data.value.magpie.downloadVersion }}。</p>
           <NAlert v-else-if="query.data.value?.magpie?.error" type="warning">{{ query.data.value.magpie.error }}</NAlert>
@@ -183,7 +194,7 @@ async function refreshProtocols() {
         </NCard>
       </div>
       <div class="config-actions">
-        <span>Bun 路径在重新加载插件后生效，数据库和 Redis 在宿主重启后生效。</span>
+        <span>Bun 路径在重新加载插件后生效，Magpie 签到开始时间保存后生效，数据库和 Redis 在宿主重启后生效。</span>
         <NButton type="primary" :loading="saving" @click="save">保存配置</NButton>
       </div>
     </NForm>

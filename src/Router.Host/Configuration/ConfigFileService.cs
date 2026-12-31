@@ -49,7 +49,9 @@ public sealed class ConfigFileService(
         "Config.json");
 
     public ConfigSnapshot Get()
-        => new(
+    {
+        var magpie = MagpieBun.Status(configuration);
+        return new(
             FilePath,
             File.Exists(FilePath),
             File.Exists(FilePath) ? "Config.json（最高优先级）" : "用户机密 > ROUTER2API_ 环境变量",
@@ -67,7 +69,13 @@ public sealed class ConfigFileService(
                 retention.CurrentValue.CleanupCron,
                 pluginLogs.CurrentValue.MinimumPluginLogLevel),
             new ConfigAppearanceSnapshot(appearance.CurrentValue.Theme, appearance.CurrentValue.ColorMode),
-            MagpieBun.Status(configuration));
+            new ConfigMagpieSnapshot(
+                magpie.BunPath,
+                magpie.ResolvedPath,
+                magpie.DownloadVersion,
+                magpie.Error,
+                MagpieCheckinSchedule.ConfiguredValue(configuration)));
+    }
 
     internal static string[] ReadPluginOrder(IConfiguration configuration)
         => configuration.GetSection(PluginOrderSection).GetChildren()
@@ -159,11 +167,17 @@ public sealed class ConfigFileService(
             if (update.Monitoring.HasValue || update.Address == "")
                 GetOrCreateObject(magpie, "DashboardMonitoring")[update.PluginKey] = update.Monitoring ?? false;
         }
-        if (request.Magpie?.BunPath is { } bunPath)
+        if (request.Magpie is { } magpieUpdate)
         {
-            bunPath = bunPath.Trim();
-            if (bunPath.Length > 0 && MagpieBun.Validate(bunPath) is { } error) throw new ArgumentException(error, nameof(request));
-            GetOrCreateObject(GetOrCreateObject(root, "Plugins"), "Magpie")["BunPath"] = bunPath;
+            var magpie = GetOrCreateObject(GetOrCreateObject(root, "Plugins"), "Magpie");
+            if (magpieUpdate.BunPath is { } bunPath)
+            {
+                bunPath = bunPath.Trim();
+                if (bunPath.Length > 0 && MagpieBun.Validate(bunPath) is { } error) throw new ArgumentException(error, nameof(request));
+                magpie["BunPath"] = bunPath;
+            }
+            if (magpieUpdate.CheckinStartTime is { } checkinStartTime)
+                magpie["CheckinStartTime"] = MagpieCheckinSchedule.Normalize(checkinStartTime);
         }
         if (request.Auth is { } authUpdate)
         {
@@ -301,9 +315,16 @@ public sealed record ConfigSnapshot(
     ConfigRedisSnapshot Redis,
     ConfigLoggingSnapshot Logging,
     ConfigAppearanceSnapshot Appearance,
-    MagpieBunStatus Magpie);
+    ConfigMagpieSnapshot Magpie);
 
-public sealed record ConfigMagpieUpdate(string? BunPath);
+public sealed record ConfigMagpieUpdate(string? BunPath = null, string? CheckinStartTime = null);
+
+public sealed record ConfigMagpieSnapshot(
+    string BunPath,
+    string? ResolvedPath,
+    string? DownloadVersion,
+    string? Error,
+    string CheckinStartTime);
 
 public sealed record ConfigPluginOrderUpdate(IReadOnlyList<string>? Keys);
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NAlert, NButton, NCard, NCheckbox, NEmpty, NForm, NFormItem, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpin, NSwitch, NTag, useMessage } from 'naive-ui'
 import { api, type MappingPreviewTarget, type ModelMapping, type ModelMappingTarget } from '@/services/api'
@@ -21,6 +21,9 @@ const keyword = ref('')
 const saving = ref(false)
 const busyId = ref<string | null>(null)
 const formError = ref('')
+const editorBody = ref<HTMLElement | null>(null)
+const targetElements = ref<HTMLElement[]>([])
+const expandedTarget = ref<number | null>(0)
 const preview = ref<MappingPreviewTarget[] | null>(null)
 const previewing = ref(false)
 const previewLabels: Record<MappingPreviewTarget['state'], string> = {
@@ -46,11 +49,48 @@ function cooldownSummary(target: ModelMappingTarget) {
 }
 function edit(mapping?: ModelMapping) {
   formError.value = ''
+  expandedTarget.value = mapping?.targets.length ? 0 : null
   editing.value = mapping ? { ...mapping, targets: mapping.targets.map(editableTarget) }
     : { id: '', name: '', enabled: true, targets: [blankTarget()] }
+  nextTick(resetEditorScroll)
 }
 function closeEditor() {
   if (!locked.value) editing.value = null
+}
+function resetEditorScroll() {
+  if (editorBody.value) editorBody.value.scrollTop = 0
+}
+function targetSummary(target: EditableTarget) {
+  return `${target.platform || '未选平台'} / ${target.model || '未选模型'}`
+}
+function scrollTargetIntoView(index: number) {
+  const body = editorBody.value
+  const target = targetElements.value[index]
+  if (!body || !target) return
+  body.scrollTop = Math.max(0, target.offsetTop)
+}
+function toggleTarget(index: number) {
+  if (expandedTarget.value === index) {
+    expandedTarget.value = null
+    return
+  }
+  expandedTarget.value = index
+  nextTick(() => scrollTargetIntoView(index))
+}
+function addTarget() {
+  const targets = editing.value!.targets
+  if (targets.length >= 32) return
+  targets.push(blankTarget())
+  expandedTarget.value = targets.length - 1
+  nextTick(() => scrollTargetIntoView(expandedTarget.value!))
+}
+function removeTarget(index: number) {
+  const targets = editing.value!.targets
+  if (targets.length <= 1) return
+  targets.splice(index, 1)
+  if (expandedTarget.value === null) return
+  if (expandedTarget.value === index) expandedTarget.value = Math.min(index, targets.length - 1)
+  else if (expandedTarget.value > index) expandedTarget.value--
 }
 function platformOptions(target: EditableTarget) {
   const options = (platforms.data.value ?? []).map(platform => ({ value: platform.name, label: `${platform.displayName || platform.name} · ${platform.pluginKey}${platform.enabled ? '' : '（已停用）'}` }))
@@ -80,8 +120,12 @@ function unavailable(target: Pick<ModelMappingTarget, 'platform' | 'pluginKey'>)
 }
 function move(index: number, direction: number) {
   const targets = editing.value!.targets
+  const nextIndex = index + direction
+  if (nextIndex < 0 || nextIndex >= targets.length) return
   const [target] = targets.splice(index, 1)
-  targets.splice(index + direction, 0, target!)
+  targets.splice(nextIndex, 0, target!)
+  if (expandedTarget.value === index) expandedTarget.value = nextIndex
+  else if (expandedTarget.value === nextIndex) expandedTarget.value = index
 }
 async function refreshMappings() {
   await queryClient.invalidateQueries({ queryKey: ['model-mappings'] })
@@ -156,46 +200,52 @@ async function remove(mapping: ModelMapping) {
       <NButton type="primary" :disabled="locked || editing !== null" @click="edit()">新建映射</NButton>
     </div>
 
-    <NModal v-if="editing" :show="true" :mask-closable="false" :close-on-esc="!locked" @update:show="show => { if (!show) closeEditor() }">
+    <NModal v-if="editing" :show="true" :mask-closable="false" :close-on-esc="!locked" @update:show="show => { if (!show) closeEditor() }" @after-enter="resetEditorScroll">
       <NCard class="mapping-editor" size="small" :title="editing.id ? '编辑模型映射' : '新建模型映射'" :closable="!locked" role="dialog" aria-modal="true" :aria-label="editing.id ? '编辑模型映射' : '新建模型映射'" @close="closeEditor">
         <NForm class="mapping-editor-form" label-placement="top" size="small" :show-feedback="false" :disabled="locked" @submit.prevent="save">
-          <div class="mapping-editor-body">
+          <div ref="editorBody" class="mapping-editor-body">
             <div class="mapping-basics">
               <NFormItem label="对外模型名" :label-props="{ for: 'mapping-name' }" required><NInput v-model:value="editing.name" placeholder="留空时根据首次选择的模型自动填写" :maxlength="128" aria-label="对外模型名" :input-props="{ id: 'mapping-name', 'aria-label': '对外模型名' }" /></NFormItem>
               <NFormItem label="启用映射"><NSwitch v-model:value="editing.enabled" size="small" aria-label="启用映射" /></NFormItem>
             </div>
             <p class="mapping-help">客户端的 model 填写此名称。尝试次数包含首次请求，1 表示只调用一次，留空继承插件；仅对允许重试的失败重试或切换，返回流后不再切换。</p>
-            <div class="mapping-target-heading"><h3>调用顺序</h3><NButton size="small" :disabled="locked || editing.targets.length >= 32" @click="editing.targets.push(blankTarget())">添加目标</NButton></div>
+            <div class="mapping-target-heading"><h3>调用顺序</h3><NButton size="small" :disabled="locked || editing.targets.length >= 32" @click="addTarget">添加目标</NButton></div>
             <ol class="mapping-target-editor">
-              <li v-for="(target, index) in editing.targets" :key="index" class="mapping-target-form">
+              <li v-for="(target, index) in editing.targets" :key="index" ref="targetElements" class="mapping-target-form" :class="{ 'mapping-target-expanded': expandedTarget === index }">
                 <div class="mapping-target-toolbar">
-                  <strong>目标 {{ index + 1 }}</strong>
+                  <button type="button" class="mapping-target-toggle" :aria-expanded="expandedTarget === index" :aria-controls="`mapping-target-body-${index}`" @click="toggleTarget(index)">
+                    <strong>目标 {{ index + 1 }}</strong>
+                    <span class="mapping-target-summary">{{ targetSummary(target) }}</span>
+                    <span class="mapping-target-toggle-text">{{ expandedTarget === index ? '收起' : '展开' }}</span>
+                  </button>
                   <div class="mapping-actions">
                     <NSwitch v-model:value="target.enabled" size="small" :aria-label="`启用目标 ${index + 1}`" :disabled="locked" />
                     <NButton size="small" :disabled="locked || index === 0" :aria-label="`上移目标 ${index + 1}`" @click="move(index, -1)">上移</NButton>
                     <NButton size="small" :disabled="locked || index === editing.targets.length - 1" :aria-label="`下移目标 ${index + 1}`" @click="move(index, 1)">下移</NButton>
-                    <NButton size="small" type="error" quaternary :disabled="locked || editing.targets.length === 1" :aria-label="`移除目标 ${index + 1}`" @click="editing.targets.splice(index, 1)">移除</NButton>
+                    <NButton size="small" type="error" quaternary :disabled="locked || editing.targets.length === 1" :aria-label="`移除目标 ${index + 1}`" @click="removeTarget(index)">移除</NButton>
                   </div>
                 </div>
-                <div class="mapping-target-fields">
-                  <NFormItem label="插件 / 平台" :label-props="{ for: `mapping-platform-${index}` }" required><NSelect :value="target.platform || null" :options="platformOptions(target)" filterable :loading="platforms.isPending.value" :input-props="{ id: `mapping-platform-${index}`, 'aria-label': `目标 ${index + 1} 平台` }" placeholder="选择插件平台" @update:value="selectPlatform(target, $event)" /></NFormItem>
-                  <NFormItem label="插件内模型" :label-props="{ for: `mapping-model-${index}` }" required><NSelect :value="target.model" :options="modelOptions(target)" filterable tag to="body" :loading="models.isFetching.value" :input-props="{ id: `mapping-model-${index}`, 'aria-label': `目标 ${index + 1} 模型` }" placeholder="选择或输入模型 ID" @update:value="selectModel(target, $event)" /></NFormItem>
-                  <NFormItem label="尝试次数（含首次）" :label-props="{ for: `mapping-attempts-${index}` }"><NInputNumber v-model:value="target.retryCount" :min="1" :max="35" :precision="0" :show-button="false" clearable placeholder="继承插件" :input-props="{ id: `mapping-attempts-${index}`, 'aria-label': `目标 ${index + 1} 尝试次数` }" /></NFormItem>
+                <div v-show="expandedTarget === index" :id="`mapping-target-body-${index}`" class="mapping-target-body">
+                  <div class="mapping-target-fields">
+                    <NFormItem label="插件 / 平台" :label-props="{ for: `mapping-platform-${index}` }" required><NSelect :value="target.platform || null" :options="platformOptions(target)" filterable :loading="platforms.isPending.value" :input-props="{ id: `mapping-platform-${index}`, 'aria-label': `目标 ${index + 1} 平台` }" placeholder="选择插件平台" @update:value="selectPlatform(target, $event)" /></NFormItem>
+                    <NFormItem label="插件内模型" :label-props="{ for: `mapping-model-${index}` }" required><NSelect :value="target.model" :options="modelOptions(target)" filterable tag to="body" :loading="models.isFetching.value" :input-props="{ id: `mapping-model-${index}`, 'aria-label': `目标 ${index + 1} 模型` }" placeholder="选择或输入模型 ID" @update:value="selectModel(target, $event)" /></NFormItem>
+                    <NFormItem label="尝试次数（含首次）" :label-props="{ for: `mapping-attempts-${index}` }"><NInputNumber v-model:value="target.retryCount" :min="1" :max="35" :precision="0" :show-button="false" clearable placeholder="继承插件" :input-props="{ id: `mapping-attempts-${index}`, 'aria-label': `目标 ${index + 1} 尝试次数` }" /></NFormItem>
+                  </div>
+                  <div class="mapping-cooldown-fields">
+                    <NFormItem label="连续失败轮数" :label-props="{ for: `mapping-failures-${index}` }"><NInputNumber v-model:value="target.failureThreshold" :min="0" :max="maxInteger" :precision="0" :show-button="false" placeholder="3" :input-props="{ id: `mapping-failures-${index}`, 'aria-label': `目标 ${index + 1} 连续失败轮数` }" /></NFormItem>
+                    <NFormItem label="冷却时间" :label-props="{ for: `mapping-cooldown-${index}` }">
+                      <div class="mapping-duration-input">
+                        <NInputNumber v-model:value="target.cooldownValue" :min="0" :max="Math.floor(maxInteger / target.cooldownUnit)" :precision="0" :show-button="false" placeholder="5" :input-props="{ id: `mapping-cooldown-${index}`, 'aria-label': `目标 ${index + 1} 冷却时间` }" />
+                        <NSelect v-model:value="target.cooldownUnit" :options="cooldownUnits" :input-props="{ 'aria-label': `目标 ${index + 1} 冷却单位` }" />
+                      </div>
+                    </NFormItem>
+                  </div>
+                  <p class="mapping-help">{{ target.failureThreshold === 0 || target.cooldownValue === 0 ? '此目标不自动冷却。' : '连续失败达到设定轮数后暂停调用；轮数或时间为 0 时不冷却。' }}</p>
+                  <NCheckbox v-model:checked="target.hideFromModelList" :disabled="locked" :aria-label="`目标 ${index + 1} 隐藏原模型`">从 /v1/models 隐藏原模型</NCheckbox>
+                  <p class="mapping-help">只隐藏此目标的原始模型，映射名仍显示，直接调用不受影响。</p>
+                  <p v-if="target.retryCount !== null" class="mapping-help">此目标最多调用 {{ target.retryCount }} 次，包含首次请求。</p>
+                  <p v-if="target.platform && unavailable(target)" class="mapping-unavailable">此插件平台当前不可用，请求时会跳过。</p>
                 </div>
-                <div class="mapping-cooldown-fields">
-                  <NFormItem label="连续失败轮数" :label-props="{ for: `mapping-failures-${index}` }"><NInputNumber v-model:value="target.failureThreshold" :min="0" :max="maxInteger" :precision="0" :show-button="false" placeholder="3" :input-props="{ id: `mapping-failures-${index}`, 'aria-label': `目标 ${index + 1} 连续失败轮数` }" /></NFormItem>
-                  <NFormItem label="冷却时间" :label-props="{ for: `mapping-cooldown-${index}` }">
-                    <div class="mapping-duration-input">
-                      <NInputNumber v-model:value="target.cooldownValue" :min="0" :max="Math.floor(maxInteger / target.cooldownUnit)" :precision="0" :show-button="false" placeholder="5" :input-props="{ id: `mapping-cooldown-${index}`, 'aria-label': `目标 ${index + 1} 冷却时间` }" />
-                      <NSelect v-model:value="target.cooldownUnit" :options="cooldownUnits" :input-props="{ 'aria-label': `目标 ${index + 1} 冷却单位` }" />
-                    </div>
-                  </NFormItem>
-                </div>
-                <p class="mapping-help">{{ target.failureThreshold === 0 || target.cooldownValue === 0 ? '此目标不自动冷却。' : '连续失败达到设定轮数后暂停调用；轮数或时间为 0 时不冷却。' }}</p>
-                <NCheckbox v-model:checked="target.hideFromModelList" :disabled="locked" :aria-label="`目标 ${index + 1} 隐藏原模型`">从 /v1/models 隐藏原模型</NCheckbox>
-                <p class="mapping-help">只隐藏此目标的原始模型，映射名仍显示，直接调用不受影响。</p>
-                <p v-if="target.retryCount !== null" class="mapping-help">此目标最多调用 {{ target.retryCount }} 次，包含首次请求。</p>
-                <p v-if="target.platform && unavailable(target)" class="mapping-unavailable">此插件平台当前不可用，请求时会跳过。</p>
               </li>
             </ol>
             <NAlert v-if="platforms.isError.value" type="error" class="mapping-feedback">平台加载失败，无法选择新目标。<NButton text @click="platforms.refetch()">重新加载</NButton></NAlert>
@@ -248,7 +298,7 @@ async function remove(mapping: ModelMapping) {
 .mapping-editor :deep(.n-card__content) { display: flex; min-height: 0; padding: 0; }
 .mapping-editor :deep(.n-form-item-label) { padding-bottom: 5px; font-size: 12px; }
 .mapping-editor-form { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; max-height: calc(100dvh - 92px); }
-.mapping-editor-body { min-height: 0; padding: 0 16px 14px; overflow-y: auto; overscroll-behavior: contain; }
+.mapping-editor-body { position: relative; flex: 1; min-height: 0; padding: 0 16px 14px; overflow-y: auto; overscroll-behavior: contain; }
 .mapping-editor-footer { flex: none; padding: 12px 16px; border-top: 1px solid var(--border); }
 .mapping-editor-footer .mapping-feedback { margin: 0 0 10px; }
 .mapping-preview { max-height: min(24dvh, 170px); overflow: auto; overflow-wrap: anywhere; margin-bottom: 10px; }
@@ -268,7 +318,13 @@ async function remove(mapping: ModelMapping) {
 .mapping-target-editor, .mapping-route-list { padding: 0; margin: 16px 0 0; list-style: none; }
 .mapping-target-editor { display: grid; gap: 10px; margin-top: 10px; }
 .mapping-target-form { border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
-.mapping-target-toolbar strong { font-size: 13px; }
+.mapping-target-form:not(.mapping-target-expanded) { padding-block: 8px; }
+.mapping-target-toolbar { gap: 8px; }
+.mapping-target-toolbar strong { flex: none; font-size: 13px; }
+.mapping-target-toggle { display: flex; flex: 1 1 150px; align-items: center; gap: 8px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.mapping-target-summary { min-width: 0; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.mapping-target-toggle-text { flex: none; color: var(--primary); font-size: 12px; }
+.mapping-target-body { padding-top: 4px; }
 .mapping-target-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 130px; gap: 12px; margin: 10px 0; }
 .mapping-target-fields :deep(.n-form-item-blank), .mapping-target-fields :deep(.n-input-number) { min-width: 0; width: 100%; }
 .mapping-cooldown-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-bottom: 8px; }
@@ -286,8 +342,14 @@ async function remove(mapping: ModelMapping) {
 .mapping-feedback { margin-top: 16px; }
 .mapping-editor-actions { justify-content: flex-end; }
 @media (max-width: 760px) {
-  .mapping-target-fields { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .mapping-cooldown-fields { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .mapping-editor { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
+  .mapping-editor :deep(.n-card-header) { padding: 12px; }
+  .mapping-editor-body { padding: 0 12px 12px; }
+  .mapping-editor-footer { padding: 10px 12px; }
+  .mapping-target-fields { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .mapping-cooldown-fields { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .mapping-target-form { padding: 10px; }
+  .mapping-target-form:not(.mapping-target-expanded) { padding-block: 7px; }
   .mapping-policy { text-align: left; }
   .mapping-card { padding: 16px; }
   .mapping-card-heading { align-items: flex-start; }

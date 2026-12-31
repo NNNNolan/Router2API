@@ -2,7 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { NButton, NInput, NPopconfirm, NSelect, NSwitch } from 'naive-ui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, type Account, type MagpieUsage, type Platform, type PluginDescriptor } from '@/services/api'
+import { api, type Account, type MagpieCheckinRecord, type MagpieCheckins, type MagpieUsage, type Platform, type PluginDescriptor } from '@/services/api'
 import MagpieLogin from './MagpieLogin.vue'
 import MagpieSubscriptionsPage from './MagpieSubscriptionsPage.vue'
 
@@ -57,11 +57,13 @@ interface RenderOptions {
   platforms?: Platform[]
   accounts?: Account[]
   usage?: Record<string, MagpieUsage>
+  checkins?: MagpieCheckins
   initialPlugin?: string
 }
 
 async function render(options: RenderOptions = {}) {
   const store = [...(options.accounts ?? [])]
+  const checkins: MagpieCheckins = structuredClone(options.checkins ?? { today: '2026-12-30', providers: [] })
   vi.spyOn(api, 'plugins').mockResolvedValue(options.plugins ?? [])
   vi.spyOn(api, 'platforms').mockResolvedValue(options.platforms ?? [])
   vi.spyOn(api, 'pluginOrder').mockResolvedValue({ keys: options.order ?? [] })
@@ -71,6 +73,25 @@ async function render(options: RenderOptions = {}) {
   })
   vi.spyOn(api, 'magpieUsage').mockImplementation(async (_pluginKey, _platform, accountId) =>
     options.usage?.[accountId] ?? emptyUsage())
+  vi.spyOn(api, 'magpieCheckins').mockImplementation(async () => structuredClone(checkins))
+  const setCheckin = vi.spyOn(api, 'setMagpieCheckin').mockImplementation(async (pluginKey, provider, enabled) => {
+    const row = checkins.providers.find(item => item.pluginKey === pluginKey && item.provider === provider)
+    if (row) row.enabled = enabled
+    return enabled
+  })
+  const runCheckin = vi.spyOn(api, 'runMagpieCheckin').mockImplementation(async (pluginKey, provider) => {
+    const row = checkins.providers.find(item => item.pluginKey === pluginKey && item.provider === provider)
+    const record: MagpieCheckinRecord = {
+      day: checkins.today, at: '2026-12-30T05:00:00.000Z', outcome: 'claimed',
+      credit: 100, streak: 3, msg: '', until: '',
+    }
+    const results = (row?.accounts ?? []).map(item => {
+      const next = { ...record }
+      item.record = next
+      return { accountId: item.accountId, label: item.label, record: next }
+    })
+    return { today: checkins.today, provider, results }
+  })
   const save = vi.spyOn(api, 'saveAccount').mockImplementation(async (platformName, payload) => {
     const index = store.findIndex(item => item.id === payload.id)
     if (index < 0) throw new Error('account not found')
@@ -97,7 +118,7 @@ async function render(options: RenderOptions = {}) {
     },
   })
   await flushPromises()
-  return { save, remove }
+  return { save, remove, setCheckin, runCheckin }
 }
 
 const button = (label: string) => view!.findAllComponents(NButton).find(item => item.text() === label)!
@@ -218,5 +239,79 @@ describe('Magpie 统一订阅管理', () => {
     expect(remove).toHaveBeenCalledWith('a1', 'magpie-alpha')
     expect(message.success).toHaveBeenCalledWith('账号已删除')
     await vi.waitFor(() => expect(view!.findAll('.magpie-account-row')).toHaveLength(0))
+  })
+
+  it('统一订阅页展示并保存每日签到，立即签到后刷新账本', async () => {
+    const plugins = [descriptor('magpie-alpha', 'Alpha')]
+    const accounts = [account('a1', 'magpie-alpha', 'alpha', { label: '开发组' })]
+    const checkins: MagpieCheckins = {
+      today: '2026-12-30',
+      providers: [{
+        pluginKey: 'magpie-alpha', provider: 'alpha', name: 'Alpha', enabled: false,
+        accounts: [{
+          accountId: 'a1', label: '开发组', enabled: true,
+          record: {
+            day: '2026-12-30', at: '2026-12-30T03:00:00.000Z', outcome: 'done',
+            credit: 50, streak: 2, msg: '', until: '',
+          },
+        }],
+      }],
+    }
+    const { setCheckin, runCheckin } = await render({ plugins, accounts, checkins })
+    await vi.waitFor(() => expect(view!.find('.magpie-checkin-section').exists()).toBe(true))
+    expect(view!.get('.magpie-checkin-section').text()).toContain('已签 1')
+    expect(view!.get('.magpie-checkin-section').text()).toContain('+50 积分')
+    expect(view!.get('.magpie-account-meta').text()).toContain('今日签到：今日已签 +50')
+
+    const switchControl = view!.get('.magpie-checkin-section').findComponent(NSwitch)
+    switchControl.vm.$emit('update:value', true)
+    await flushPromises()
+    expect(setCheckin).toHaveBeenCalledWith('magpie-alpha', 'alpha', true)
+    expect(message.success).toHaveBeenCalledWith('已开启每日自动签到')
+    await vi.waitFor(() => expect(
+      view!.get('.magpie-checkin-section').findComponent(NSwitch).props('value')).toBe(true))
+
+    await button('立即签到').trigger('click')
+    await flushPromises()
+    expect(runCheckin).toHaveBeenCalledWith('magpie-alpha', 'alpha')
+    expect(message.success).toHaveBeenCalledWith(expect.stringContaining('签到完成'))
+    await vi.waitFor(() => expect(view!.get('.magpie-checkin-section').text()).toContain('已领取 1 · +100 积分'))
+  })
+
+  it('每日签到按插件分卡展示，多个提供方的开关和手动签到互不干扰', async () => {
+    const plugins = [descriptor('magpie-alpha', 'Alpha'), descriptor('magpie-beta', 'Beta')]
+    const accounts = [account('a1', 'magpie-alpha', 'alpha'), account('b1', 'magpie-beta', 'beta')]
+    const checkins: MagpieCheckins = {
+      today: '2026-12-30',
+      providers: [
+        {
+          pluginKey: 'magpie-alpha', provider: 'alpha', name: 'Alpha', enabled: true,
+          accounts: [{
+            accountId: 'a1', label: 'a1', enabled: true,
+            record: { day: '2026-12-30', at: '2026-12-30T03:00:00.000Z', outcome: 'done', credit: 50, streak: 1, msg: '', until: '' },
+          }],
+        },
+        {
+          pluginKey: 'magpie-beta', provider: 'beta', name: 'Beta', enabled: false,
+          accounts: [{ accountId: 'b1', label: 'b1', enabled: true, record: null }],
+        },
+      ],
+    }
+    const { setCheckin, runCheckin } = await render({ plugins, accounts, checkins })
+    await vi.waitFor(() => expect(view!.findAll('.magpie-checkin-row')).toHaveLength(2))
+    const rows = view!.findAll('.magpie-checkin-row')
+    expect(rows[0]!.text()).toContain('Alpha')
+    expect(rows[0]!.text()).toContain('已签 1')
+    expect(rows[1]!.text()).toContain('Beta')
+    expect(rows[1]!.text()).toContain('今日未签到')
+
+    rows[1]!.findComponent(NSwitch).vm.$emit('update:value', true)
+    await flushPromises()
+    expect(setCheckin).toHaveBeenCalledWith('magpie-beta', 'beta', true)
+    const runButtons = view!.findAllComponents(NButton).filter(item => item.text() === '立即签到')
+    expect(runButtons).toHaveLength(2)
+    await runButtons[1]!.trigger('click')
+    await flushPromises()
+    expect(runCheckin).toHaveBeenCalledWith('magpie-beta', 'beta')
   })
 })

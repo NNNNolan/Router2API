@@ -131,6 +131,7 @@ export interface MagpieListing {
   unsupported: string | null
   readsUsage: boolean
   pageOnly?: boolean
+  requiresBackend?: boolean
 }
 export interface MagpiePage {
   html: string
@@ -196,6 +197,37 @@ export interface MagpieUsage {
   resets: { count: number; until: string } | null
   windows: MagpieUsageWindow[]
 }
+export interface MagpieCheckinRecord {
+  day: string
+  at: string
+  outcome: string
+  credit: number
+  streak: number
+  msg: string
+  until: string
+}
+export interface MagpieCheckinAccount {
+  accountId: string
+  label: string
+  enabled: boolean
+  record: MagpieCheckinRecord | null
+}
+export interface MagpieCheckinProvider {
+  pluginKey: string
+  provider: string
+  name: string
+  enabled: boolean
+  accounts: MagpieCheckinAccount[]
+}
+export interface MagpieCheckins {
+  today: string
+  providers: MagpieCheckinProvider[]
+}
+export interface MagpieCheckinRun {
+  today: string
+  provider: string
+  results: Array<{ accountId: string; label: string; record: MagpieCheckinRecord }>
+}
 export interface PluginReloadResult { pluginKey: string; outcome: 'loaded' | 'failed' | 'disabled' | 'removed'; activeVersion: string | null; reason: string | null }
 export interface PluginReleaseSummary { tag: string; publishedAt: string | null }
 export interface PluginReleaseEntry { id: string; name: string; description: string; runtime: string; version: string; asset: string; sha256: string; contentSha256?: string | null; sizeBytes: number }
@@ -226,7 +258,7 @@ export interface RequestLog { cancelled?: boolean; id: string; traceId: string; 
 export interface TaskLog { id: string; pluginKey: string; platform: string | null; taskName: string; accountId: string | null; status: string; message: string | null; error: string | null; detailsJson: string | null; durationMs: number; startedAt: string; finishedAt: string | null }
 export interface PluginLog { id: string; pluginKey: string; platform: string | null; level: string; eventType: string; message: string; traceId: string | null; taskName: string | null; accountId: string | null; model: string | null; statusCode: number | null; durationMs: number | null; detailsJson: string | null; createdAt: string }
 export interface ConfigSnapshot {
-  magpie?: { bunPath: string; resolvedPath: string | null; downloadVersion: string | null; error: string | null }
+  magpie?: { bunPath: string; resolvedPath: string | null; downloadVersion: string | null; error: string | null; checkinStartTime: string }
   appearance: AppearanceSettings
   configPath: string
   fileExists: boolean
@@ -456,6 +488,13 @@ export const api = {
   magpieUsage: async (id: string, provider: string, accountId: string, signal?: AbortSignal) =>
     normalizeMagpieUsage(await request<unknown>(
       `/api/admin/magpie/${encodeURIComponent(id)}/usage${queryString({ provider, accountId })}`, { signal })),
+  magpieCheckins: () => request<MagpieCheckins>('/api/admin/magpie/checkins'),
+  setMagpieCheckin: (id: string, provider: string, enabled: boolean) =>
+    request<boolean>('/api/admin/magpie/' + encodeURIComponent(id) + '/checkin',
+      { method: 'PUT', body: { provider, enabled } }),
+  runMagpieCheckin: (id: string, provider: string) =>
+    request<MagpieCheckinRun>('/api/admin/magpie/' + encodeURIComponent(id) + '/checkin',
+      { method: 'POST', body: { provider } }),
   addPluginRepository: (owner: string, repo: string) => request<PluginRepository>('/api/admin/plugin-repositories', { method: 'POST', body: { owner, repo } }),
   pluginReleases: (owner: string, repo: string) => request<PluginReleaseSummary[]>(`/api/admin/plugin-repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases`),
   pluginReleaseIndex: (owner: string, repo: string, tag: string) => request<PluginReleaseIndex>(`/api/admin/plugin-repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases/${encodeURIComponent(tag)}`),

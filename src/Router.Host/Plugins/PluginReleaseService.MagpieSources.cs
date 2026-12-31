@@ -133,9 +133,10 @@ public sealed partial class PluginReleaseService
             var description = (summary?["zh"] ?? summary?["en"] ?? row["description"])?.ToString() ?? "";
             var unsupported = UnsupportedKind(kind);
             if (spec != package && !string.IsNullOrEmpty(row["dir"]?.ToString())) unsupported = "暂不支持仓库子目录";
+            var external = MagpiePageLoader.UsesExternalDashboard(package);
             listings.Add(new(id, package, row["name"]?.ToString() ?? repo.Split('/')[1], description, [], kind,
                 row["version"]?.ToString() ?? "", unsupported, false, "", Repository: spec == package ? null : repo,
-                Stars: row["stars"]?.GetValue<int>() ?? 0));
+                Stars: row["stars"]?.GetValue<int>() ?? 0, PageOnly: external, RequiresBackend: external));
         }
         if (listings.Count == 0) throw new InvalidDataException("Magpie 第三方目录没有有效插件。");
         return listings;

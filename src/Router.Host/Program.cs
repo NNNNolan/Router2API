@@ -106,6 +106,7 @@ builder.Services.AddHttpClient("MagpieMarket").ConfigurePrimaryHttpMessageHandle
 builder.Services.AddSingleton<PluginTaskRunner>();
 builder.Services.AddSingleton<IPluginTaskInvoker>(sp => sp.GetRequiredService<PluginTaskRunner>());
 builder.Services.AddHostedService<PluginScheduledTaskHostedService>();
+builder.Services.AddHostedService<MagpieCheckinHostedService>();
 builder.Services.AddSingleton<DashboardMonitor>();
 builder.Services.AddSingleton<DashboardProxyGrants>();
 builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<DashboardMonitor>());

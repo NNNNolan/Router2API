@@ -88,7 +88,7 @@ async function install() {
     const plugin = await api.installMagpie({ source: sourceId.value, spec: spec.value, version: item.version, revision: item.revision, replace: replacing.value })
     emit('installed')
     open.value = false
-    const status = plugin.state === 'Disabled' ? '已更新，当前已禁用' : item.pageOnly ? '已安装入口页' : '已安装'
+    const status = plugin.state === 'Disabled' ? '已更新，当前已禁用' : item.pageOnly && !item.requiresBackend ? '已安装入口页' : '已安装'
     message.success(item.name + ' v' + plugin.version + ' ' + status)
   } catch (e) { error.value = e instanceof Error ? e.message : '安装失败' }
   finally { busy.value = false }
@@ -169,8 +169,9 @@ async function install() {
           <small v-if="sourceId === 'github'">{{ spec }} · {{ preview.revision.slice(0, 12) }}</small>
           <div>{{ preview.description }}</div>
           <NAlert v-if="preview.unsupported" type="error">{{ preview.unsupported }}</NAlert>
-          <NAlert v-else-if="preview.kind === 'page'" :type="preview.pageOnly ? 'warning' : 'info'">
-            <template v-if="preview.pageOnly">仅安装看板入口页。可以在浏览器中填写看板地址，或在服务端配置管理员只读转发。看板服务由外部管理。</template>
+          <NAlert v-else-if="preview.kind === 'page'" :type="preview.pageOnly || preview.requiresBackend ? 'warning' : 'info'">
+            <template v-if="preview.pageOnly && preview.requiresBackend">独立看板插件。安装后由宿主启动插件后台，可在当前页面通过 Router2API 查看看板。</template>
+            <template v-else-if="preview.pageOnly">仅安装看板入口页。可以在浏览器中填写看板地址，或在服务端配置管理员只读转发。看板服务由外部管理。</template>
             <template v-else>页面在浏览器沙箱运行，可保存本地偏好。</template>
             <template v-if="preview.readsUsage">允许读取宿主用量统计或平台列表。</template>
           </NAlert>
@@ -181,7 +182,7 @@ async function install() {
         <NAlert v-if="error" type="error">{{ error }}</NAlert>
         <div class="modal-actions">
           <NButton :disabled="busy" @click="open = false">取消</NButton>
-          <NButton v-if="preview" type="primary" :loading="busy" :disabled="!!preview.unsupported" @click="install">{{ previous ? '确认覆盖' : preview.pageOnly ? '仅安装入口页' : '确认安装' }}</NButton>
+          <NButton v-if="preview" type="primary" :loading="busy" :disabled="!!preview.unsupported" @click="install">{{ previous ? '确认覆盖' : preview.pageOnly && !preview.requiresBackend ? '仅安装入口页' : '确认安装' }}</NButton>
           <NButton v-else-if="direct" type="primary" :loading="busy" :disabled="!spec.trim()" @click="resolve()">读取插件信息</NButton>
         </div>
       </div>

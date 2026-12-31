@@ -1,5 +1,8 @@
 using System.Buffers;
 using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Http.Features;
 using Router.Contracts.Host;
@@ -13,6 +16,47 @@ namespace Router.Host.Api;
 
 internal static class MagpieDashboard
 {
+    private const int MaxRewritableResponseBytes = 2 * 1024 * 1024;
+    private static readonly Regex RootHtmlAttribute = new(
+        """(?<![-\w])(?<head>(?:src|href|action|poster|formaction)\s*=\s*)(?<quote>["'])(?<url>/(?!/)[^"']*)\k<quote>""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex CssRootUrl = new(
+        """url\(\s*(?<quote>["']?)(?<url>/(?!/)[^)"']*)\k<quote>""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex CssRootImport = new(
+        """(?<![-\w])@import\s+(?<quote>["'])(?<url>/(?!/)[^"']*)\k<quote>""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex HtmlHead = new(
+        """<head\b[^>]*>""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex HtmlMetaCharset = new(
+        """<meta\b[^>]*\bcharset\s*=\s*["']?[^"'\s>]+["']?[^>]*>""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private const string ProxyShimTemplate = """
+        <script>(()=>{
+          const prefix = __ROUTER2API_PROXY_PREFIX__;
+          const rewrite = value => {
+            if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.startsWith(prefix)) return value;
+            return prefix + value.slice(1);
+          };
+          const originalFetch = window.fetch;
+          if (originalFetch) window.fetch = function(input, init) {
+            if (input instanceof URL && input.host === location.host) {
+              const path = rewrite(input.pathname);
+              if (path !== input.pathname) input = new URL(path + input.search + input.hash, location.href);
+            } else {
+              input = rewrite(input);
+            }
+            return originalFetch.call(this, input, init);
+          };
+          const originalOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+            return originalOpen.call(this, method, rewrite(url), ...rest);
+          };
+        })();</script>
+        """;
+
     internal sealed record Edit(string? Address, string Revision, bool? Monitoring = null);
 
     internal static IResult List(HttpContext context, IPluginCatalog catalog, IConfiguration configuration, [FromServices] DashboardMonitor monitor)
@@ -143,9 +187,9 @@ internal static class MagpieDashboard
     {
         if (context.Items[typeof(AdminPrincipal)] is not AdminPrincipal) return Results.Unauthorized();
         if (!PluginCatalog.SafePluginKey(pluginKey)) return Results.NotFound();
-        if (catalog is not PluginCatalog host || host.GetMagpiePage(pluginKey) is not { HasDashboard: true })
+        if (catalog is not PluginCatalog host || host.GetMagpiePage(pluginKey) is not { HasDashboard: true } page)
             return Results.NotFound(new { error = "插件未启用或没有独立看板" });
-        if (DashboardSettings.Destination(configuration, pluginKey) is not { } address)
+        if (DashboardDestination(configuration, pluginKey, page) is not { } address)
             return Results.BadRequest(new { error = "请先配置看板转发地址" });
         if (DashboardSettings.Parse(address) is null)
             return Results.BadRequest(new { error = "独立看板的服务地址配置无效" });
@@ -175,12 +219,12 @@ internal static class MagpieDashboard
             await WriteProxyErrorAsync(context, StatusCodes.Status401Unauthorized, "看板会话已失效，请重新打开");
             return;
         }
-        if (catalog is not PluginCatalog host || host.GetMagpiePage(grant.PluginKey) is not { HasDashboard: true })
+        if (catalog is not PluginCatalog host || host.GetMagpiePage(grant.PluginKey) is not { HasDashboard: true } page)
         {
             await WriteProxyErrorAsync(context, StatusCodes.Status404NotFound, "插件未启用或看板转发已取消");
             return;
         }
-        if (DashboardSettings.Destination(configuration, grant.PluginKey) is not { } address)
+        if (DashboardDestination(configuration, grant.PluginKey, page) is not { } address)
         {
             await WriteProxyErrorAsync(context, StatusCodes.Status404NotFound, "插件未启用或看板转发已取消");
             return;
@@ -243,6 +287,14 @@ internal static class MagpieDashboard
                 return;
             }
 
+            if (HttpMethods.IsGet(context.Request.Method) &&
+                await RewriteProxyResponseAsync(response, $"/api/magpie/dashboard/{Uri.EscapeDataString(token)}/", cancellationToken) is { } rewritten)
+            {
+                context.Response.ContentLength = rewritten.Length;
+                await context.Response.Body.WriteAsync(rewritten, cancellationToken);
+                return;
+            }
+
             await context.Response.StartAsync(cancellationToken);
             var buffer = ArrayPool<byte>.Shared.Rent(16 * 1024);
             try
@@ -301,6 +353,69 @@ internal static class MagpieDashboard
         target = root.AbsoluteUri + string.Join('/', segments.Select(Uri.EscapeDataString)) + query.ToUriComponent();
         return true;
     }
+
+    private static async Task<byte[]?> RewriteProxyResponseAsync(HttpResponseMessage response, string prefix, CancellationToken token)
+    {
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        var isHtml = string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mediaType, "application/xhtml+xml", StringComparison.OrdinalIgnoreCase);
+        var isCss = string.Equals(mediaType, "text/css", StringComparison.OrdinalIgnoreCase);
+        if ((!isHtml && !isCss) || response.Content.Headers.ContentLength is > MaxRewritableResponseBytes) return null;
+
+        var bytes = await response.Content.ReadAsByteArrayAsync(token);
+        if (bytes.Length > MaxRewritableResponseBytes) return null;
+        var encoding = ResponseEncoding(response);
+        var text = encoding.GetString(bytes);
+        var rewritten = isHtml ? RewriteHtml(text, prefix) : RewriteCss(text, prefix);
+        return encoding.GetBytes(rewritten);
+    }
+
+    private static string RewriteHtml(string html, string prefix)
+    {
+        html = RootHtmlAttribute.Replace(html, match =>
+        {
+            var url = match.Groups["url"].Value;
+            if (url.StartsWith(prefix, StringComparison.Ordinal)) return match.Value;
+            var quote = match.Groups["quote"].Value;
+            return match.Groups["head"].Value + quote + prefix + url[1..] + quote;
+        });
+        html = RewriteCss(html, prefix);
+        var shim = ProxyShimTemplate.Replace("__ROUTER2API_PROXY_PREFIX__",
+            JsonSerializer.Serialize(prefix), StringComparison.Ordinal);
+        var anchor = HtmlMetaCharset.Match(html);
+        if (!anchor.Success) anchor = HtmlHead.Match(html);
+        return anchor.Success ? html.Insert(anchor.Index + anchor.Length, shim) : shim + html;
+    }
+
+    private static string RewriteCss(string css, string prefix)
+    {
+        css = CssRootUrl.Replace(css, match =>
+        {
+            var url = match.Groups["url"].Value;
+            if (url.StartsWith(prefix, StringComparison.Ordinal)) return match.Value;
+            var quote = match.Groups["quote"].Value;
+            return $"url({quote}{prefix}{url[1..]}{quote})";
+        });
+        return CssRootImport.Replace(css, match =>
+        {
+            var url = match.Groups["url"].Value;
+            if (url.StartsWith(prefix, StringComparison.Ordinal)) return match.Value;
+            var quote = match.Groups["quote"].Value;
+            return $"@import {quote}{prefix}{url[1..]}{quote}";
+        });
+    }
+
+    private static Encoding ResponseEncoding(HttpResponseMessage response)
+    {
+        var charset = response.Content.Headers.ContentType?.CharSet?.Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(charset)) return Encoding.UTF8;
+        try { return Encoding.GetEncoding(charset); }
+        catch (ArgumentException) { return Encoding.UTF8; }
+    }
+
+    private static string? DashboardDestination(IConfiguration configuration, string pluginKey, MagpiePage? page)
+        => DashboardSettings.Destination(configuration, pluginKey)
+            ?? (page?.DefaultPort is { } port ? $"http://127.0.0.1:{port}/" : null);
 
     private static void PrepareProxyResponse(HttpContext context)
     {

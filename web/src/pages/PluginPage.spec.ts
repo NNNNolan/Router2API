@@ -270,11 +270,9 @@ it('WorkBuddy 任务入口页与看板同时渲染，默认地址、服务端覆
     await view.get('.dashboard-bar form').trigger('submit')
     await flushPromises()
     expect(view.get('.dashboard-link').attributes('href')).toBe(address || dashboard)
-    expect(view.find('.dashboard-proxy-link').exists()).toBe(Boolean(address))
-    if (address) {
-      expect(view.get('.dashboard-proxy-link').attributes('href')).toBe('/dashboards/' + key)
-      expect(view.get('.dashboard-proxy-link').attributes('target')).toBeUndefined()
-    }
+    expect(view.find('.dashboard-proxy-link').exists()).toBe(true)
+    expect(view.get('.dashboard-proxy-link').attributes('href')).toBe('/dashboards/' + key)
+    expect(view.get('.dashboard-proxy-link').attributes('target')).toBeUndefined()
     expect(view.find('.check').exists()).toBe(!address)
     expect((await request('get')).body.dashboardUrl).toBe(address || dashboard)
     expect(view.find('.dashboard-bar [role="alert"]').exists()).toBe(false)

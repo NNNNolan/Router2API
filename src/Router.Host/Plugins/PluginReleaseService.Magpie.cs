@@ -12,7 +12,7 @@ namespace Router.Host.Plugins;
 internal sealed record MagpieListing(string Id, string Package, string Name, string Description, string[] Providers,
     string Kind, string Version, string? Unsupported, bool ReadsUsage, string Revision,
     [property: System.Text.Json.Serialization.JsonIgnore] string? Url = null,
-    string? Repository = null, int Stars = 0, bool PageOnly = false);
+    string? Repository = null, int Stars = 0, bool PageOnly = false, bool RequiresBackend = false);
 
 public sealed partial class PluginReleaseService
 {
@@ -90,7 +90,8 @@ public sealed partial class PluginReleaseService
         return new(id, name!, MagpieManifest.HasPage(manifest) ? MagpiePageLoader.Title(manifest, name!) : name!, manifest["description"]?.ToString() ?? "", [],
             kind, version, page ? MagpiePageLoader.Unsupported(manifest) : UnsupportedKind(kind),
             page && MagpiePageLoader.ReadsUsage(manifest), revision, url,
-            PageOnly: page && MagpiePageLoader.UsesExternalDashboard(name));
+            PageOnly: page && MagpiePageLoader.UsesExternalDashboard(name),
+            RequiresBackend: HasHostEntry(manifest));
     }
 
     internal static JsonObject ReadMagpieManifest(string root)

@@ -95,6 +95,45 @@ describe('模型映射管理', () => {
     expect(number('目标 2 冷却时间').props('value')).toBe(5)
   })
 
+  it('多目标默认展开首个目标，切换、排序和移除时保持当前展开项', async () => {
+    const page = await render([mapping])
+    await click('编辑')
+    let toggles = page.findAll('.mapping-target-toggle')
+    expect(toggles.map(toggle => toggle.attributes('aria-expanded'))).toEqual(['true', 'false'])
+    expect((page.get('#mapping-target-body-0').element as HTMLElement).style.display).not.toBe('none')
+    expect((page.get('#mapping-target-body-1').element as HTMLElement).style.display).toBe('none')
+    expect(toggles[0]!.text()).toContain('a / real-a')
+    expect(toggles[1]!.text()).toContain('b / real-b')
+
+    await toggles[1]!.trigger('click')
+    expect(page.findAll('.mapping-target-toggle').map(toggle => toggle.attributes('aria-expanded'))).toEqual(['false', 'true'])
+    expect((page.get('#mapping-target-body-0').element as HTMLElement).style.display).toBe('none')
+    expect((page.get('#mapping-target-body-1').element as HTMLElement).style.display).not.toBe('none')
+
+    page.findAllComponents(NButton).find(button => button.attributes('aria-label') === '上移目标 2')!.vm.$emit('click')
+    await flushPromises()
+    toggles = page.findAll('.mapping-target-toggle')
+    expect(toggles.map(toggle => toggle.attributes('aria-expanded'))).toEqual(['true', 'false'])
+    expect(toggles[0]!.text()).toContain('b / real-b')
+
+    await click('添加目标')
+    expect(page.findAll('.mapping-target-toggle').map(toggle => toggle.attributes('aria-expanded'))).toEqual(['false', 'false', 'true'])
+    page.findAllComponents(NButton).find(button => button.attributes('aria-label') === '移除目标 3')!.vm.$emit('click')
+    await flushPromises()
+    expect(page.findAll('.mapping-target-toggle').map(toggle => toggle.attributes('aria-expanded'))).toEqual(['false', 'true'])
+  })
+
+  it('重新打开编辑弹窗时正文回到顶部', async () => {
+    const page = await render([mapping])
+    await click('编辑')
+    const body = page.get('.mapping-editor-body').element as HTMLElement
+    body.scrollTop = 180
+    expect(body.scrollTop).toBe(180)
+    await click('取消')
+    await click('编辑')
+    expect((page.get('.mapping-editor-body').element as HTMLElement).scrollTop).toBe(0)
+  })
+
   it.each([[3600, 2, 7200], [60, 5, 300], [1, 45, 45]])('按单位 %s 将输入 %s 换算为 %s 秒保存', async (unit, value, seconds) => {
     const write = vi.spyOn(api, 'saveModelMapping').mockResolvedValue(mapping)
     const page = await render([mapping])

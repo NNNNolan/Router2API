@@ -8,7 +8,7 @@ import ConfigPage from './ConfigPage.vue'
 const message = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 vi.mock('naive-ui', async importOriginal => ({ ...await importOriginal<typeof import('naive-ui')>(), useMessage: () => message }))
 const initial: ConfigSnapshot = {
-  magpie: { bunPath: '', resolvedPath: '/usr/local/bin/bun', downloadVersion: null, error: null },
+  magpie: { bunPath: '', resolvedPath: '/usr/local/bin/bun', downloadVersion: null, error: null, checkinStartTime: '10:00' },
   configPath: 'test/config.json', fileExists: true, source: 'test', appearance: { theme: 'default', colorMode: 'light' },
   auth: { adminEnabled: true, sessionLifetimeHours: 12, administratorCount: 1, apiKeyEnabled: true, apiKeyPreview: '********', apiKeyConfigured: true },
   database: { path: 'test.db', logPath: 'test.logs.db' }, redis: { connectionString: '', instanceName: 'test:' },
@@ -56,6 +56,19 @@ it('自动检测到的 Bun 路径只用于提示，手动指定才保存覆盖�
   await path.setValue('D:\\Apps\\bun.exe')
   await save()
   expect(write).toHaveBeenCalledWith(expect.objectContaining({ magpie: { bunPath: 'D:\\Apps\\bun.exe' } }))
+})
+
+it('保存 Magpie 每日签到开始时间（北京时间）', async () => {
+  const write = vi.spyOn(api, 'saveConfig').mockResolvedValue({
+    ...initial,
+    magpie: { ...initial.magpie!, checkinStartTime: '08:30' },
+  })
+  const page = await render()
+  const input = page.get<HTMLInputElement>('input[aria-label="Magpie 每日签到开始时间（北京时间）"]')
+  expect(input.element.value).toBe('10:00')
+  await input.setValue('08:30')
+  await save()
+  expect(write).toHaveBeenCalledWith(expect.objectContaining({ magpie: { checkinStartTime: '08:30' } }))
 })
 
 it('保存失败保留编辑选择和已生效的主题，并显示错误', async () => {
