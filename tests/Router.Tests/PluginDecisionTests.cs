@@ -179,7 +179,8 @@ public sealed class PluginDecisionTests
             """, null, "{}"), PluginTestHost.Create("test"));
         var executor = new PluginAttemptExecutor(Accounts().Object, proxies.Object, subscriptions.Object, new ResourceLeaseManager(),
             reports.Object, Mock.Of<ISharedKeyValueStore>(), factory.Object, new PluginPolicyRegistry(), Mock.Of<IModelMetadataCatalog>(),
-            Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance, resilience, Options.Create(new PluginExecutionOptions()));
+            Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance, resilience, Options.Create(new PluginExecutionOptions()),
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
         var result = await executor.ExecuteAsync("test", "test", terminal, Request(), "trace", Overrides());
         result.Attempt.Decision!.ProxyAction.Should().Be(transportFails ? PluginProxyAction.Cooldown : PluginProxyAction.None);
         result.Attempt.IsTransportFailure.Should().Be(transportFails);
@@ -229,7 +230,8 @@ public sealed class PluginDecisionTests
         => new(accounts.Object, Mock.Of<IProxyStore>(), Mock.Of<IProxySubscriptionService>(), new ResourceLeaseManager(),
             Mock.Of<IProxyPolicyStore>(), Mock.Of<ISharedKeyValueStore>(), HttpFactory().Object, policies,
             Mock.Of<IModelMetadataCatalog>(), Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance,
-            resilience, Options.Create(new PluginExecutionOptions()));
+            resilience, Options.Create(new PluginExecutionOptions()),
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
     private static async IAsyncEnumerable<StreamChunk> Body()
     {
         await Task.Yield();

@@ -2,7 +2,12 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
 import { NButton, NInput, NPopconfirm, NSelect, NSwitch } from 'naive-ui'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api, type Account, type MagpieCheckinRecord, type MagpieCheckins, type MagpieUsage, type Platform, type PluginDescriptor } from '@/services/api'
+import {
+  api, type Account, type MagpieCheckinRecord, type MagpieCheckins, type MagpieModelFilter,
+  type MagpieModelFilterConfig, type MagpieModelFilterProvider, type MagpieUsage, type Platform,
+  type PluginDescriptor,
+} from '@/services/api'
+import MagpieModelFilterModal from '@/components/MagpieModelFilterModal.vue'
 import MagpieLogin from './MagpieLogin.vue'
 import MagpieSubscriptionsPage from './MagpieSubscriptionsPage.vue'
 
@@ -58,12 +63,16 @@ interface RenderOptions {
   accounts?: Account[]
   usage?: Record<string, MagpieUsage>
   checkins?: MagpieCheckins
+  modelFilters?: Record<string, Record<string, MagpieModelFilter>>
+  modelFilterConfigs?: Record<string, MagpieModelFilterProvider[]>
   initialPlugin?: string
 }
 
 async function render(options: RenderOptions = {}) {
   const store = [...(options.accounts ?? [])]
   const checkins: MagpieCheckins = structuredClone(options.checkins ?? { today: '2026-12-30', providers: [] })
+  const modelFilters = structuredClone(options.modelFilters ?? {})
+  const modelFilterConfigs = structuredClone(options.modelFilterConfigs ?? {})
   vi.spyOn(api, 'plugins').mockResolvedValue(options.plugins ?? [])
   vi.spyOn(api, 'platforms').mockResolvedValue(options.platforms ?? [])
   vi.spyOn(api, 'pluginOrder').mockResolvedValue({ keys: options.order ?? [] })
@@ -74,6 +83,23 @@ async function render(options: RenderOptions = {}) {
   vi.spyOn(api, 'magpieUsage').mockImplementation(async (_pluginKey, _platform, accountId) =>
     options.usage?.[accountId] ?? emptyUsage())
   vi.spyOn(api, 'magpieCheckins').mockImplementation(async () => structuredClone(checkins))
+  vi.spyOn(api, 'magpieModelFilters').mockImplementation(async () => structuredClone(modelFilters))
+  vi.spyOn(api, 'magpieModelFilter').mockImplementation(async pluginKey => {
+    const config: MagpieModelFilterConfig = {
+      pluginKey,
+      providers: structuredClone(modelFilterConfigs[pluginKey] ?? []),
+    }
+    return config
+  })
+  const setModelFilter = vi.spyOn(api, 'setMagpieModelFilter').mockImplementation(
+    async (pluginKey, provider, models, noModels) => {
+      const filter: MagpieModelFilter = { models: [...models], noModels }
+      modelFilters[pluginKey] ??= {}
+      modelFilters[pluginKey][provider] = filter
+      const configured = modelFilterConfigs[pluginKey]?.find(item => item.id === provider)
+      if (configured) configured.filter = structuredClone(filter)
+      return structuredClone(filter)
+    })
   const setCheckin = vi.spyOn(api, 'setMagpieCheckin').mockImplementation(async (pluginKey, provider, enabled) => {
     const row = checkins.providers.find(item => item.pluginKey === pluginKey && item.provider === provider)
     if (row) row.enabled = enabled
@@ -118,10 +144,18 @@ async function render(options: RenderOptions = {}) {
     },
   })
   await flushPromises()
-  return { save, remove, setCheckin, runCheckin }
+  return { save, remove, setCheckin, runCheckin, setModelFilter }
 }
 
 const button = (label: string) => view!.findAllComponents(NButton).find(item => item.text() === label)!
+const bodyButton = (label: string) => [...document.body.querySelectorAll<HTMLButtonElement>('button')]
+  .find(item => item.textContent?.replace(/\s+/g, ' ').trim() === label)
+
+async function setTextInput(input: HTMLInputElement, value: string) {
+  input.value = value
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  await flushPromises()
+}
 
 describe('Magpie 统一订阅管理', () => {
   it('只汇总 Magpie 提供方插件，按插件顺序展示并聚合运行中账号积分', async () => {
@@ -331,5 +365,142 @@ describe('Magpie 统一订阅管理', () => {
     await button('复制').trigger('click')
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/\/magpie-login$/)))
     expect(message.success).toHaveBeenCalledWith('已复制公开登录地址')
+  })
+
+  it('订阅卡片展示各插件的模型输出范围摘要', async () => {
+    const plugins = [
+      descriptor('magpie-alpha', 'Alpha'),
+      descriptor('magpie-beta', 'Beta'),
+      descriptor('magpie-gamma', 'Gamma'),
+    ]
+    await render({
+      plugins,
+      modelFilters: {
+        'magpie-alpha': { alpha: { models: ['model-a', 'model-b'], noModels: false } },
+        'magpie-beta': { beta: { models: [], noModels: true } },
+      },
+    })
+
+    await vi.waitFor(() => {
+      const cards = view!.findAll('.magpie-subscription-card')
+      expect(cards[1]!.text()).toContain('已选 2 项')
+      expect(cards[2]!.text()).toContain('不输出模型')
+      expect(cards[3]!.text()).toContain('全部模型')
+    })
+    const cards = view!.findAll('.magpie-subscription-card')
+    expect(cards[1]!.find('.magpie-subscription-model-row button').exists()).toBe(true)
+    expect(cards[2]!.text()).toContain('输出模型：')
+  })
+
+  it('输出模型弹窗支持搜索、全选，并保留当前不可用的已选模型', async () => {
+    const alpha = descriptor('magpie-alpha', 'Alpha')
+    const providers: MagpieModelFilterProvider[] = [{
+      id: 'alpha',
+      name: 'Alpha',
+      models: [
+        { id: 'model-a', name: 'Model A', context: 128000, reasoning: true, free: true },
+        { id: 'model-b', name: 'Model B', context: 64000, reasoning: false, free: false },
+        { id: 'model-c', name: 'Model C', context: 0, reasoning: false, free: false },
+      ],
+      filter: { models: ['gone-model', 'model-a'], noModels: false },
+    }]
+    const { setModelFilter } = await render({
+      plugins: [alpha],
+      platforms: [platform('alpha', 'magpie-alpha')],
+      modelFilterConfigs: { 'magpie-alpha': providers },
+    })
+
+    const card = view!.findAll('.magpie-subscription-card')[1]!
+    await card.get('.magpie-subscription-model-row button').trigger('click')
+    await flushPromises()
+    expect(view!.findComponent(MagpieModelFilterModal).exists()).toBe(true)
+    await vi.waitFor(() => expect(document.body.textContent).toContain('保留 1 个当前不可用'))
+    expect(document.body.textContent).toContain('当前不可用')
+    expect(document.body.textContent).toContain('已选 2 项')
+
+    const search = document.body.querySelector<HTMLInputElement>('input[placeholder="搜索模型名称或 ID"]')
+    expect(search).not.toBeNull()
+    await setTextInput(search!, 'model-b')
+    const rows = [...document.body.querySelectorAll('.magpie-model-row')]
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.textContent).toContain('Model B')
+
+    bodyButton('全选')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('已选 3 项')
+    bodyButton('保存')!.click()
+    await flushPromises()
+
+    expect(setModelFilter).toHaveBeenCalledWith(
+      'magpie-alpha',
+      'alpha',
+      ['gone-model', 'model-a', 'model-b'],
+      false,
+    )
+    expect(message.success).toHaveBeenCalledWith('模型输出范围已保存')
+    await vi.waitFor(() => expect(view!.findComponent(MagpieModelFilterModal).exists()).toBe(false))
+    await vi.waitFor(() => expect(card.text()).toContain('已选 3 项'))
+  })
+
+  it('输出模型弹窗按提供方切换，支持清空、不输出和恢复全部模型', async () => {
+    const alpha = descriptor('magpie-alpha', 'Alpha')
+    const providers: MagpieModelFilterProvider[] = [
+      {
+        id: 'alpha',
+        name: 'Alpha 国内',
+        models: [{ id: 'a1', name: 'A1', context: 32000, reasoning: false, free: false }],
+        filter: { models: [], noModels: false },
+      },
+      {
+        id: 'alpha-ai',
+        name: 'Alpha 国际',
+        models: [{ id: 'x1', name: 'X1', context: 0, reasoning: false, free: true }],
+        filter: { models: ['x1'], noModels: false },
+      },
+    ]
+    const { setModelFilter } = await render({
+      plugins: [alpha],
+      platforms: [platform('alpha', 'magpie-alpha'), platform('alpha-ai', 'magpie-alpha')],
+      modelFilterConfigs: { 'magpie-alpha': providers },
+    })
+    const card = view!.findAll('.magpie-subscription-card')[1]!
+
+    async function openModal() {
+      await card.get('.magpie-subscription-model-row button').trigger('click')
+      await vi.waitFor(() => expect(document.body.querySelectorAll('[role="tab"]').length).toBe(2))
+    }
+
+    await openModal()
+    const tabs = [...document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    tabs[1]!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('X1')
+    expect(document.body.textContent).toContain('已选 1 项')
+
+    bodyButton('清空')!.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('至少需要勾选一个模型')
+    expect(bodyButton('保存')!.disabled).toBe(true)
+
+    document.body.querySelector<HTMLInputElement>('input[type="radio"][value="none"]')!.click()
+    await flushPromises()
+    expect(bodyButton('保存')!.disabled).toBe(false)
+    bodyButton('保存')!.click()
+    await flushPromises()
+    expect(setModelFilter).toHaveBeenCalledWith('magpie-alpha', 'alpha-ai', [], true)
+    await vi.waitFor(() => expect(view!.findComponent(MagpieModelFilterModal).exists()).toBe(false))
+    await vi.waitFor(() => expect(card.text()).toContain('不输出模型'))
+
+    await openModal()
+    const reloadedTabs = [...document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    reloadedTabs[1]!.click()
+    await vi.waitFor(() => expect(document.body.textContent).toContain('不输出'))
+    document.body.querySelector<HTMLInputElement>('input[type="radio"][value="all"]')!.click()
+    await flushPromises()
+    expect(bodyButton('保存')!.disabled).toBe(false)
+    bodyButton('保存')!.click()
+    await flushPromises()
+    expect(setModelFilter).toHaveBeenLastCalledWith('magpie-alpha', 'alpha-ai', [], false)
+    await vi.waitFor(() => expect(card.text()).toContain('全部模型'))
   })
 })

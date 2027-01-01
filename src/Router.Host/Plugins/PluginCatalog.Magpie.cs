@@ -115,9 +115,10 @@ public sealed partial class PluginCatalog
                                 throw new InvalidDataException($"平台 {name} 已由其他插件注册。");
                         var host = hostFactory.Create(package.Key, names);
                         var builder = new PluginBuilder();
-                        builder.ProxyPolicy(p => p.MaxAttempts(1));
                         loaded = names.Select(name => new LoadedPlatform(name, package.Key, candidate.DisplayNames[name], null,
-                            new MagpiePlatformTerminal(candidate, name, _execution.ReadIdleTimeout), host, builder, [], TimeSpan.FromMinutes(5))).ToArray();
+                            new MagpiePlatformTerminal(candidate, package.Key, name, _execution.ReadIdleTimeout, _modelCooldowns,
+                                MagpieModelFilters), host, builder,
+                            [], TimeSpan.FromMinutes(5))).ToArray();
                     }
                     var mainPage = page is { HasRealPage: true }
                         ? new PluginMainPage(page.ExternalTitle ?? entry.Name, page.Html, entry.Version)
@@ -336,9 +337,11 @@ public sealed partial class PluginCatalog
             if (attributes.HasFlag(FileAttributes.Directory)) await CopyMagpieAsync(path, destination, token);
             else
             {
-                await using var input = File.OpenRead(path);
-                await using var output = File.Create(destination);
-                await input.CopyToAsync(output, token);
+                var unixMode = OperatingSystem.IsWindows() ? 0 : File.GetUnixFileMode(path);
+                await using (var input = File.OpenRead(path))
+                await using (var output = File.Create(destination))
+                    await input.CopyToAsync(output, token);
+                if (unixMode != 0) PluginReleaseService.ApplyUnixFileMode(destination, unixMode);
             }
         }
     }

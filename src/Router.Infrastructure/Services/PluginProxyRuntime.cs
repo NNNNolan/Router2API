@@ -24,7 +24,8 @@ public sealed class PluginAttemptExecutor(
     IPluginLogSink pluginLogs,
     ILogger<PluginAttemptExecutor> logger,
     PluginResiliencePipelines resilience,
-    IOptions<PluginExecutionOptions> executionOptions) : IPluginAttemptExecutor
+    IOptions<PluginExecutionOptions> executionOptions,
+    PluginModelCooldownStore modelCooldowns) : IPluginAttemptExecutor
 {
     public Task<PluginInvocationResult> ExecuteAsync(
         string pluginKey,
@@ -72,6 +73,9 @@ public sealed class PluginAttemptExecutor(
         using var invocation = new PluginInvocationScope(policyOptions, executionOptions.Value, cancellationToken, setupBudget);
         var resilienceContext = ResilienceContextPool.Shared.Get(invocation.Token);
         resilienceContext.Properties.Set(PluginResiliencePipelines.AttemptRetries, Math.Clamp(policyOptions.MaxAttempts - 1, 0, 34));
+        var supportsModelCooldown = terminal is IPluginModelCooldownTerminal;
+        PluginInvocationResult? lastRetryableFailure = null;
+        var attemptNumber = 0;
 
         try
         {
@@ -87,18 +91,34 @@ public sealed class PluginAttemptExecutor(
             });
             await ClampReasoningAsync(platformName, request, invocation.Token);
             var result = await resilience.Attempts.ExecuteAsync(
-                async ctx => await ExecuteAttemptAsync(
-                    pluginKey,
-                    platformName,
-                    terminal,
-                    request,
-                    traceId,
-                    overrides,
-                    policyOptions,
-                    accountPolicy,
-                    attemptDetails,
-                    invocation,
-                    ctx.CancellationToken),
+                async ctx =>
+                {
+                    var currentAttempt = attemptNumber++;
+                    var attempt = await ExecuteAttemptAsync(
+                        pluginKey,
+                        platformName,
+                        terminal,
+                        request,
+                        traceId,
+                        overrides,
+                        policyOptions,
+                        accountPolicy,
+                        attemptDetails,
+                        invocation,
+                        ctx.CancellationToken);
+                    if (supportsModelCooldown
+                        && !PluginResponseLifetime.HasStream(attempt.Response)
+                        && attempt.Attempt.Decision is { Retry: PluginRetryAction.NextAttempt })
+                        lastRetryableFailure = DetachRetryableFailure(attempt);
+                    if (currentAttempt > 0
+                        && lastRetryableFailure is not null
+                        && attempt.Attempt.Decision is { ReasonCode: "no-account", Retry: PluginRetryAction.None })
+                    {
+                        ctx.Properties.Set(PluginResiliencePipelines.AttemptRetries, currentAttempt);
+                        return lastRetryableFailure;
+                    }
+                    return attempt;
+                },
                 resilienceContext);
             if (PluginResponseLifetime.HasStream(result.Response))
             {
@@ -272,9 +292,11 @@ public sealed class PluginAttemptExecutor(
         CancellationToken cancellationToken)
     {
         IReadOnlyList<Account> accountCandidates;
+        var includeModelCooldowns = terminal is IPluginModelCooldownTerminal && overrides?.SkipCooldown != true;
         using (var stage = RequestTrace.Measure("account.selection", pluginKey, platformName, request.Model))
         {
-            accountCandidates = await GetAccountsAsync(pluginKey, platformName, request, overrides, accountPolicy, cancellationToken);
+            accountCandidates = await GetAccountsAsync(
+                pluginKey, platformName, request, overrides, accountPolicy, includeModelCooldowns, cancellationToken);
             stage?.SetResult(accountCandidates.Count == 0 ? "unavailable" : "completed");
         }
         if (accountCandidates.Count == 0)
@@ -497,6 +519,7 @@ public sealed class PluginAttemptExecutor(
         AdapterRequest request,
         TestOverrides? overrides,
         PluginAccountPolicy accountPolicy,
+        bool includeModelCooldowns,
         CancellationToken cancellationToken)
     {
         if (overrides?.AccountId is { Length: > 0 } accountId)
@@ -504,7 +527,8 @@ public sealed class PluginAttemptExecutor(
             var forced = await accounts.GetAsync(pluginKey, accountId, cancellationToken);
             return forced is null
                 ? []
-                : await FilterAccountsAsync(pluginKey, platformName, [forced], request, overrides, accountPolicy, cancellationToken);
+                : await FilterAccountsAsync(pluginKey, platformName, [forced], request, overrides, accountPolicy,
+                    includeModelCooldowns, cancellationToken);
         }
 
         // 优先级和权重应覆盖插件平台的全部账号，不能只考虑第一页可用账号。
@@ -514,7 +538,8 @@ public sealed class PluginAttemptExecutor(
                 ? await store.QueryCandidatesAsync(pluginKey, platformName, overrides?.SkipCooldown == true,
                     DateTimeOffset.UtcNow, null, 0, cancellationToken)
                 : await accounts.ListAsync(pluginKey, platformName, cancellationToken);
-            return await FilterAccountsAsync(pluginKey, platformName, all, request, overrides, accountPolicy, cancellationToken);
+            return await FilterAccountsAsync(pluginKey, platformName, all, request, overrides, accountPolicy,
+                includeModelCooldowns, cancellationToken);
         }
 
         const int pageSize = 100;
@@ -525,7 +550,8 @@ public sealed class PluginAttemptExecutor(
                     DateTimeOffset.UtcNow, page, pageSize, cancellationToken)
                 : (await accounts.QueryAsync(
                     new AccountQuery(pluginKey, platformName, Page: page, PageSize: pageSize), cancellationToken)).Items;
-            var result = await FilterAccountsAsync(pluginKey, platformName, candidates, request, overrides, accountPolicy, cancellationToken);
+            var result = await FilterAccountsAsync(pluginKey, platformName, candidates, request, overrides, accountPolicy,
+                includeModelCooldowns, cancellationToken);
             if (result.Count > 0 || candidates.Count < pageSize)
                 return result;
         }
@@ -540,6 +566,7 @@ public sealed class PluginAttemptExecutor(
         AdapterRequest request,
         TestOverrides? overrides,
         PluginAccountPolicy policy,
+        bool includeModelCooldowns,
         CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
@@ -576,14 +603,34 @@ public sealed class PluginAttemptExecutor(
             if (selected is null || selected.Count > candidates.Length
                 || selected.Any(item => item is null || !byId.ContainsKey(item.AccountId) || !seen.Add(item.AccountId)))
                 throw new InvalidOperationException("Account selection returned duplicate or foreign account IDs.");
-            return selected.Where(item => item.Eligible)
+            var filtered = selected.Where(item => item.Eligible)
                 .OrderBy(item => item.PreferredExpiry ?? DateTimeOffset.MaxValue).ThenByDescending(item => item.Weight)
                 .ThenBy(_ => Random.Shared.Next()).Select(item => byId[item.AccountId]).ToArray();
+            return await FilterModelCooldownsAsync(
+                pluginKey, platformName, request.Model, filtered, includeModelCooldowns, cancellationToken);
         }
-        if (policy.PreferredExpirySelector is null && policy.WeightSelector is null) return candidates;
-        return candidates.OrderBy(present => policy.PreferredExpirySelector?.Invoke(present) ?? DateTimeOffset.MaxValue)
+        var ordered = policy.PreferredExpirySelector is null && policy.WeightSelector is null
+            ? candidates
+            : candidates.OrderBy(present => policy.PreferredExpirySelector?.Invoke(present) ?? DateTimeOffset.MaxValue)
             .ThenByDescending(present => policy.WeightSelector?.Invoke(present, request) ?? 0)
             .ThenBy(_ => policy.WeightSelector is null && policy.PreferredExpirySelector is null ? 0 : Random.Shared.Next()).ToArray();
+        return await FilterModelCooldownsAsync(
+            pluginKey, platformName, request.Model, ordered, includeModelCooldowns, cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<Account>> FilterModelCooldownsAsync(
+        string pluginKey,
+        string platformName,
+        string model,
+        Account[] candidates,
+        bool includeModelCooldowns,
+        CancellationToken cancellationToken)
+    {
+        if (!includeModelCooldowns || candidates.Length == 0) return candidates;
+        var expiries = await modelCooldowns.GetExpiriesAsync(
+            pluginKey, platformName, model, candidates.Select(account => account.Id).ToArray(), cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        return candidates.Where((_, index) => expiries[index] is null || expiries[index] <= now).ToArray();
     }
 
     private async Task<IReadOnlyList<ProxyEndpoint>> GetProxiesAsync(
@@ -682,6 +729,26 @@ public sealed class PluginAttemptExecutor(
 
     private static string FormatProxy(ProxyEndpoint proxy)
         => $"{proxy.Scheme.ToString().ToLowerInvariant()}://{proxy.Host}:{proxy.Port}";
+
+    private static PluginInvocationResult DetachRetryableFailure(PluginInvocationResult result)
+    {
+        var response = result.Response;
+        return result with
+        {
+            Response = new AdapterResponse
+            {
+                StatusCode = response.StatusCode,
+                IsStreaming = response.IsStreaming,
+                Completion = response.Completion,
+                Error = response.Error,
+                ErrorType = response.ErrorType,
+                Usage = response.Usage,
+                IsRawPassthrough = response.IsRawPassthrough,
+                RawContent = response.RawContent?.ToArray(),
+                ContentType = response.ContentType
+            }
+        };
+    }
 
     private async Task ApplyAccountDecisionAsync(
         string pluginKey,

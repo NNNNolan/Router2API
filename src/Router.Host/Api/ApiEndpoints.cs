@@ -1152,13 +1152,29 @@ public static class ApiEndpoints
                 ["data"] = MagpieGatewayModels.Rows(gatewayModels)
             });
         }
-        bool IsAvailable(ModelMappingTarget target) => target.ResolvePlatform(platforms, out _) is not null;
+        var models = await catalog.ListAsync(cancellationToken);
         var activeMappings = mappings.List().Where(mapping => mapping.Enabled).ToArray();
+        var allTargets = activeMappings.SelectMany(mapping => mapping.Targets)
+            .DistinctBy(target => $"{target.Platform}\0{target.Model}", StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var targetStates = await Task.WhenAll(allTargets.Select(async target =>
+        {
+            var registration = target.ResolvePlatform(platforms, out _);
+            var available = registration is not null &&
+                (registration.Terminal is not IModelScopeTerminal scope ||
+                 await scope.AllowsModelAsync(target.Model, cancellationToken));
+            return (Key: $"{target.Platform}\0{target.Model}", available);
+        }));
+        var availableTargets = targetStates
+            .GroupBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Any(item => item.available),
+                StringComparer.OrdinalIgnoreCase);
+        bool IsAvailable(ModelMappingTarget target) =>
+            availableTargets.GetValueOrDefault($"{target.Platform}\0{target.Model}");
         var hiddenModels = activeMappings.SelectMany(mapping => mapping.Targets)
             .Where(target => target.HideFromModelList && IsAvailable(target))
             .Select(target => $"{target.Platform}/{target.Model}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var models = await catalog.ListAsync(cancellationToken);
         var endpoints = models.ToLookup(model => model.Id, model => model.PreferredEndpoint, StringComparer.OrdinalIgnoreCase);
         ModelDescriptor DescribeMapping(ModelMapping mapping)
         {

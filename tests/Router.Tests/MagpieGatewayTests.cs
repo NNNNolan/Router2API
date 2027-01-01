@@ -20,19 +20,78 @@ namespace Router.Tests;
 public sealed class MagpieGatewayTests
 {
     [TestMethod]
+    [DoNotParallelize]
     public void HostEnvironmentIsolatesPluginDataAndGateway()
     {
         var data = Path.Combine("test", "magpie");
-        var env = MagpieHost.BuildEnvironment(data, "127.0.0.1:45678");
-        env["MAGPIE_CONFIG_DIR"].Should().Be(data);
-        env["WB_CONFIG_DIR"].Should().Be(data);
-        env["MAGPIE_FINGERPRINT_DATA_DIR"].Should().Be(Path.Combine(data, "fingerprint"));
-        env["MAGPIE_ADDR"].Should().Be("127.0.0.1:45678");
-        env["MAGPIE_FINGERPRINT_GATEWAY"].Should().Be("http://127.0.0.1:45678");
+        var values = new Dictionary<string, string?>
+        {
+            ["XDG_CONFIG_HOME"] = "/app/data/magpie-home/.config",
+            ["XDG_DATA_HOME"] = "/app/data/magpie-home/.local/share",
+            ["SSL_CERT_FILE"] = "/etc/ssl/private-ca.pem",
+            ["MAGPIE_HTTPS_PROXY"] = "http://magpie-proxy:8080",
+            ["HTTPS_PROXY"] = "http://host-proxy:8080",
+            ["HTTP_PROXY"] = "http://host-http-proxy:8080",
+            ["ALL_PROXY"] = "socks5://host-all-proxy:1080",
+            ["NO_PROXY"] = "localhost,.internal",
+            ["PROGRAMFILES"] = @"C:\Program Files",
+            ["PROGRAMFILES(X86)"] = @"C:\Program Files (x86)",
+            ["PROGRAMW6432"] = @"C:\Program Files",
+            ["WINDIR"] = @"C:\Windows",
+            ["PATHEXT"] = ".COM;.EXE;.BAT",
+            ["DISPLAY"] = ":99",
+            ["WAYLAND_DISPLAY"] = "wayland-0",
+            ["XAUTHORITY"] = "/run/user/1000/xauthority",
+            ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus",
+            ["XDG_RUNTIME_DIR"] = "/run/user/1000",
+            ["XINGCHI_BROWSER"] = "/opt/browser/chrome",
+            ["XINGCHI_PROFILE"] = "/app/data/xingchi-profile",
+            ["ROUTER2API_Database__Path"] = "/private/router.db",
+            ["WORKBUDDY_PLUS_DIR"] = "/single-plugin",
+            ["WORKBUDDY_PLUS_MAGPIE_DIR"] = "/single-plugin/magpie"
+        };
+        var previous = values.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (key, value) in values) Environment.SetEnvironmentVariable(key, value);
+            var env = MagpieHost.BuildEnvironment(data, "127.0.0.1:45678");
+            env["MAGPIE_CONFIG_DIR"].Should().Be(data);
+            env["WB_CONFIG_DIR"].Should().Be(data);
+            env["MAGPIE_FINGERPRINT_DATA_DIR"].Should().Be(Path.Combine(data, "fingerprint"));
+            env["MAGPIE_ADDR"].Should().Be("127.0.0.1:45678");
+            env["MAGPIE_FINGERPRINT_GATEWAY"].Should().Be("http://127.0.0.1:45678");
+            env["XDG_CONFIG_HOME"].Should().Be("/app/data/magpie-home/.config");
+            env["XDG_DATA_HOME"].Should().Be("/app/data/magpie-home/.local/share");
+            env["SSL_CERT_FILE"].Should().Be("/etc/ssl/private-ca.pem");
+            env["MAGPIE_HTTPS_PROXY"].Should().Be("http://magpie-proxy:8080");
+            env["MAGPIE_HTTP_PROXY"].Should().Be("http://host-http-proxy:8080");
+            env["MAGPIE_ALL_PROXY"].Should().Be("socks5://host-all-proxy:1080");
+            env["MAGPIE_NO_PROXY"].Should().Be("localhost,.internal");
+            env["PROGRAMFILES"].Should().Be(@"C:\Program Files");
+            env["PROGRAMFILES(X86)"].Should().Be(@"C:\Program Files (x86)");
+            env["PROGRAMW6432"].Should().Be(@"C:\Program Files");
+            env["WINDIR"].Should().Be(@"C:\Windows");
+            env["PATHEXT"].Should().Be(".COM;.EXE;.BAT");
+            env["DISPLAY"].Should().Be(":99");
+            env["WAYLAND_DISPLAY"].Should().Be("wayland-0");
+            env["XAUTHORITY"].Should().Be("/run/user/1000/xauthority");
+            env["DBUS_SESSION_BUS_ADDRESS"].Should().Be("unix:path=/run/user/1000/bus");
+            env["XDG_RUNTIME_DIR"].Should().Be("/run/user/1000");
+            env["XINGCHI_BROWSER"].Should().Be("/opt/browser/chrome");
+            env["XINGCHI_PROFILE"].Should().Be("/app/data/xingchi-profile");
+            env.Should().NotContainKeys(
+                "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "ROUTER2API_Database__Path",
+                "WORKBUDDY_PLUS_DIR", "WORKBUDDY_PLUS_MAGPIE_DIR");
+            if (!OperatingSystem.IsWindows()) env["PWD"].Should().Be(Path.GetFullPath(data));
 
-        var noAddress = MagpieHost.BuildEnvironment(data, null);
-        noAddress.Should().NotContainKey("MAGPIE_ADDR");
-        noAddress.Should().NotContainKey("MAGPIE_FINGERPRINT_GATEWAY");
+            var noAddress = MagpieHost.BuildEnvironment(data, null);
+            noAddress.Should().NotContainKey("MAGPIE_ADDR");
+            noAddress.Should().NotContainKey("MAGPIE_FINGERPRINT_GATEWAY");
+        }
+        finally
+        {
+            foreach (var (key, value) in previous) Environment.SetEnvironmentVariable(key, value);
+        }
     }
 
     [TestMethod]

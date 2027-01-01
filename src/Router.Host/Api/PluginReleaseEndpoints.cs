@@ -19,6 +19,8 @@ public static class PluginReleaseEndpoints
             => Execute(() => service.MagpieMarketAsync(source, token)));
         magpie.MapGet("/stats", (PluginReleaseService service, CancellationToken token)
             => Execute(() => service.MagpieStatsAsync(token)));
+        magpie.MapGet("/model-filters", (PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.MagpieModelFiltersAsync(token)));
         magpie.MapPost("/resolve", (MagpieSelection request, PluginReleaseService service, CancellationToken token)
             => Execute(() => service.ResolveMagpieAsync(request, token)));
         magpie.MapPost("/install", (MagpieSelection request, PluginReleaseService service, CancellationToken token)
@@ -39,6 +41,11 @@ public static class PluginReleaseEndpoints
         app.MapPut("/api/admin/magpie/{id}/option", (string id, MagpieOption request, PluginCatalog catalog, CancellationToken token)
             => Execute(() => catalog.SetMagpieOptionAsync(id, request, token)))
             .WithMetadata(new RequestSizeLimitAttribute(4096));
+        app.MapGet("/api/admin/magpie/{id}/model-filter", (string id, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.MagpieModelFilterAsync(id, token)));
+        app.MapPut("/api/admin/magpie/{id}/model-filter", (string id, MagpieModelFilterUpdate request, PluginCatalog catalog, CancellationToken token)
+            => Execute(() => catalog.SetMagpieModelFilterAsync(id, request, token)))
+            .WithMetadata(new RequestSizeLimitAttribute(256 * 1024));
         app.MapPost("/api/admin/plugins/upload", UploadAsync)
             .WithMetadata(new RequestSizeLimitAttribute(PluginReleaseService.MaxArchiveBytes + 1024 * 1024));
         app.MapGet("/api/admin/plugin-repositories", async (PluginReleaseService service, CancellationToken token)

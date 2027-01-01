@@ -8,9 +8,27 @@ using Router.Infrastructure.Services;
 
 namespace Router.Host.Plugins.Magpie;
 
-[CredentialSchema(CredentialKind.Magpie)]
-internal sealed class MagpiePlatformTerminal(MagpieHost host, string platform, TimeSpan idle) : IPlatformTerminal
+internal interface IModelScopeTerminal
 {
+    Task<bool> AllowsModelAsync(string model, CancellationToken cancellationToken);
+}
+
+[CredentialSchema(CredentialKind.Magpie)]
+internal sealed class MagpiePlatformTerminal(
+    MagpieHost host,
+    string pluginKey,
+    string platform,
+    TimeSpan idle,
+    PluginModelCooldownStore modelCooldowns,
+    MagpieModelFilterStore modelFilters) : IPlatformTerminal, IPluginModelCooldownTerminal, IModelScopeTerminal
+{
+    private static readonly TimeSpan DefaultCooldown = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan MinimumCooldown = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MaximumCooldown = TimeSpan.FromDays(30);
+
+    public async Task<bool> AllowsModelAsync(string model, CancellationToken cancellationToken)
+        => (await modelFilters.GetAsync(pluginKey, platform, cancellationToken)).Allows(model);
+
     public async Task<CredentialValidationResult> ValidateCredentialAsync(Credential credential, CancellationToken cancellationToken)
     {
         if (credential is not MagpieCredential auth) return new(false, "请从 Magpie 登录入口关联账号。");
@@ -33,15 +51,29 @@ internal sealed class MagpiePlatformTerminal(MagpieHost host, string platform, T
         var provider = await host.ProviderAsync(platform, context.ForceRefresh, cancellationToken);
         if (!string.IsNullOrWhiteSpace(provider["listError"]?.ToString()))
             throw new InvalidOperationException("Magpie 上游模型查询失败，请检查登录状态和网络。");
-        return provider["models"]!.AsArray().OfType<JsonObject>().Select(m => new ModelDescriptor(
+        var filter = await modelFilters.GetAsync(pluginKey, platform, cancellationToken);
+        return ApplyFilter(provider["models"]!.AsArray().OfType<JsonObject>().Select(Describe), filter);
+    }
+
+    internal static IReadOnlyList<ModelDescriptor> ApplyFilter(IEnumerable<ModelDescriptor> models, MagpieModelFilter filter)
+    {
+        var available = models.ToArray();
+        if (filter.NoModels) return [];
+        if (filter.Models.Length == 0) return available;
+        return filter.Models
+            .Select(id => available.FirstOrDefault(model => string.Equals(model.Id, id, StringComparison.Ordinal)))
+            .OfType<ModelDescriptor>()
+            .ToArray();
+    }
+
+    private static ModelDescriptor Describe(JsonObject m) => new(
             m["id"]!.GetValue<string>(), (m["name"] ?? m["id"])!.GetValue<string>(), m["context"]?.GetValue<int>() ?? 0,
             InputLimit: m["input"]?.GetValue<int>() ?? 0, OutputLimit: m["output"]?.GetValue<int>() ?? 0,
             SupportsReasoning: m["reasoning"]?.GetValue<bool>() == true)
         {
             PreferredEndpoint = PreferredEndpoint(m),
             IsFree = m["free"]?.GetValue<bool>() == true
-        }).ToArray();
-    }
+        };
 
     private static string? PreferredEndpoint(JsonObject model)
     {
@@ -65,6 +97,8 @@ internal sealed class MagpiePlatformTerminal(MagpieHost host, string platform, T
             return Error(400, "Magpie 需要 Chat Completions、Responses、Messages 或 Speech 原始请求。");
         try
         {
+            var filter = await modelFilters.GetAsync(pluginKey, platform, token);
+            if (CheckModelFilter(request.Model, filter) is { } blocked) return blocked;
             var provider = await host.ProviderAsync(platform, false, token);
             var key = MagpieAccounts.Key(platform, context.Account.Id);
             if (context.Account.Credential is not MagpieCredential || !HasAccount(provider, key))
@@ -98,23 +132,30 @@ internal sealed class MagpiePlatformTerminal(MagpieHost host, string platform, T
             if (collectStream) body["stream"] = true;
             var response = await client.FetchAsync(new HostFetchRequest(platform, key, upstream, npm, url, "POST",
                 headers, JsonSerializer.SerializeToUtf8Bytes(body), null, proxy), token);
-            return await ReadResponseAsync(response, context, collectStream);
+            return await ReadResponseAsync(response, context, idle, modelCooldowns, collectStream);
         }
         catch (PluginHostException) { return Error(502, "Magpie 请求失败，请检查运行时及提供方账号。"); }
     }
 
-    private async Task<PluginInvocationResult> ReadResponseAsync(HttpResponseMessage response, PluginAttemptContext context, bool collectStream)
+    internal static async Task<PluginInvocationResult> ReadResponseAsync(
+        HttpResponseMessage response,
+        PluginAttemptContext context,
+        TimeSpan idle,
+        PluginModelCooldownStore modelCooldowns,
+        bool collectStream)
     {
         var source = new JsHttpSource(response, null, null, CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken), idle);
         var transferred = false;
         try
         {
             var status = source.StatusCode;
-            var attempt = new PluginAttemptDecision
-            {
-                FailureKind = response.IsSuccessStatusCode ? PluginFailureKind.None : PluginFailureKind.Upstream,
-                ReasonCode = "magpie_response"
-            }.ToResult(status);
+            var now = DateTimeOffset.UtcNow;
+            var action = ClassifyResponse(response, now);
+            if (action.ModelCooldown is { } modelCooldown)
+                await modelCooldowns.SetAsync(
+                    context.PluginKey, context.PlatformName, context.Request.Model, context.Account.Id,
+                    now.Add(modelCooldown), action.Decision.ReasonCode, context.CancellationToken);
+            var attempt = action.Decision.ToResult(status);
             if (response.IsSuccessStatusCode && (context.Request.Stream ||
                 string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase)))
             {
@@ -151,4 +192,76 @@ internal sealed class MagpiePlatformTerminal(MagpieHost host, string platform, T
     private static PluginInvocationResult Error(int status, string message) =>
         new(new AdapterResponse { StatusCode = status, Error = message },
             new PluginAttemptDecision { FailureKind = PluginFailureKind.Plugin, ReasonCode = "magpie_error" }.ToResult(status));
+
+    internal static PluginInvocationResult? CheckModelFilter(string model, MagpieModelFilter filter)
+    {
+        if (filter.Allows(model)) return null;
+        var message = $"模型 {model} 未在 Magpie 订阅中开放。";
+        return new(new AdapterResponse { StatusCode = 403, Error = message, ErrorType = "magpie_model_filtered" },
+            new PluginAttemptDecision
+            {
+                FailureKind = PluginFailureKind.Upstream,
+                Retry = PluginRetryAction.None,
+                ReasonCode = "magpie_model_filtered"
+            }.ToResult(403, message));
+    }
+
+    internal static MagpieResponseAction ClassifyResponse(HttpResponseMessage response, DateTimeOffset now)
+    {
+        if (response.IsSuccessStatusCode)
+            return new(new PluginAttemptDecision { FailureKind = PluginFailureKind.None, ReasonCode = "magpie_response" });
+
+        var status = (int)response.StatusCode;
+        if (status == 401 && IsSignInRefreshKept(response))
+            return new(new PluginAttemptDecision
+            {
+                FailureKind = PluginFailureKind.InvalidCredential,
+                Retry = PluginRetryAction.NextAttempt,
+                ReasonCode = "magpie_sign_in_refresh"
+            });
+        if (status is 401 or 403 or 429)
+        {
+            var reasonCode = status switch
+            {
+                401 => "magpie_sign_in_rejected",
+                403 => "magpie_forbidden",
+                _ => "magpie_rate_limited"
+            };
+            return new(new PluginAttemptDecision
+            {
+                FailureKind = status == 401 ? PluginFailureKind.InvalidCredential : PluginFailureKind.Upstream,
+                Retry = PluginRetryAction.NextAttempt,
+                ReasonCode = reasonCode
+            }, CooldownDelay(response, now));
+        }
+        if (status is 408 or 425 or >= 500)
+            return new(new PluginAttemptDecision
+            {
+                FailureKind = PluginFailureKind.Upstream,
+                Retry = PluginRetryAction.NextAttempt,
+                ReasonCode = "magpie_upstream_unavailable"
+            });
+        return new(new PluginAttemptDecision { FailureKind = PluginFailureKind.Upstream, ReasonCode = "magpie_response" });
+    }
+
+    private static bool IsSignInRefreshKept(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("x-magpie-sign-in", out var values)
+            ? values.SelectMany(value => value.Split(',')).Select(value => value.Trim())
+                .Any(value => string.Equals(value, "kept", StringComparison.OrdinalIgnoreCase))
+            : false;
+
+    private static TimeSpan CooldownDelay(HttpResponseMessage response, DateTimeOffset now)
+    {
+        var requested = response.Headers.RetryAfter switch
+        {
+            { Delta: { } delta } => delta,
+            { Date: { } date } => date - now,
+            _ => (TimeSpan?)null
+        };
+        if (requested is null || requested <= TimeSpan.Zero) return DefaultCooldown;
+        if (requested < MinimumCooldown) return MinimumCooldown;
+        return requested > MaximumCooldown ? MaximumCooldown : requested.Value;
+    }
 }
+
+internal sealed record MagpieResponseAction(PluginAttemptDecision Decision, TimeSpan? ModelCooldown = null);

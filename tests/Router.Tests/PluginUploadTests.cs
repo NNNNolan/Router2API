@@ -1209,6 +1209,44 @@ public sealed class PluginUploadTests
     }
 
     [TestMethod]
+    public async Task MagpieLoginPreservesOpenedAndActionablePluginErrors()
+    {
+        if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun for Magpie login tests.");
+        await using var fixture = new Fixture();
+        using var zip = MagpieZip("demo");
+        await fixture.Service.UploadAsync(zip, CancellationToken.None);
+        const string plugin = "magpie-demo";
+
+        var authorization = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(
+            plugin, new("authorize", "demo", Method: 3), CancellationToken.None));
+        authorization.GetProperty("method").GetString().Should().Be("auto");
+        authorization.GetProperty("url").GetString().Should().Be("https://login.test/auto");
+        authorization.GetProperty("instructions").GetString().Should().Contain("自动继续");
+        authorization.GetProperty("opened").GetBoolean().Should().BeTrue();
+
+        var linked = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(
+            plugin, new("callback", "demo", Method: 3,
+                Generation: authorization.GetProperty("generation").GetString(),
+                Session: authorization.GetProperty("session").GetString()), CancellationToken.None));
+        linked.GetProperty("label").GetString().Should().Be("Auto User");
+        fixture.Linked.Should().ContainSingle().Which.Label.Should().Be("Auto User");
+
+        Func<Task> missingBrowser = () =>
+            fixture.Catalog.MagpieLoginAsync(plugin, new("authorize", "demo", Method: 4), CancellationToken.None);
+        await missingBrowser.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*未检测到本机 Chrome 或 Edge*");
+
+        var rejected = JsonSerializer.SerializeToElement(await fixture.Catalog.MagpieLoginAsync(
+            plugin, new("authorize", "demo", Method: 5), CancellationToken.None));
+        Func<Task> rejectedCallback = () => fixture.Catalog.MagpieLoginAsync(
+            plugin, new("callback", "demo", Method: 5,
+                Generation: rejected.GetProperty("generation").GetString(),
+                Session: rejected.GetProperty("session").GetString()), CancellationToken.None);
+        await rejectedCallback.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("*登录页拒绝了该账号*");
+    }
+
+    [TestMethod]
     public async Task MagpiePublicLoginIsRateLimitedPerClient()
     {
         await using var fixture = new Fixture();
@@ -1964,7 +2002,19 @@ public sealed class PluginUploadTests
                       method: 'code', callback: async code => ({type:'success', access:crypto.randomUUID(), refresh:crypto.randomUUID(),
                         ...JSON.parse(code || '{}') })
                     })},
-                    {type:'api', label:'With identity', authorize: async inputs => ({type:'success', ...JSON.parse(inputs.identity)})}
+                    {type:'api', label:'With identity', authorize: async inputs => ({type:'success', ...JSON.parse(inputs.identity)})},
+                    {type:'oauth', label:'Auto', authorize: async () => ({
+                      url: 'https://login.test/auto', instructions: '在浏览器中登录，完成后自动继续', method: 'auto', opened: true,
+                      callback: async () => ({type:'success', access:crypto.randomUUID(), refresh:crypto.randomUUID(),
+                        accountId: 'Auto User', uid: 'auto-1'})
+                    })},
+                    {type:'oauth', label:'Missing browser', authorize: async () => {
+                      throw new Error('未检测到本机 Chrome 或 Edge')
+                    } },
+                    {type:'oauth', label:'Rejected callback', authorize: async () => ({
+                      url: '', instructions: '', method: 'auto', opened: true,
+                      callback: async () => ({type:'failed', error:'登录页拒绝了该账号'})
+                    })}
                   ],
                     same: (a, b) => a.uid && b.uid ? a.uid === b.uid && a.enterpriseId === b.enterpriseId : undefined,
                     refresh: async () => ({ access: crypto.randomUUID(), expires: Date.now() + 3600000, renewed: true }),
@@ -2438,7 +2488,9 @@ public sealed class PluginUploadTests
                 });
             Catalog = new PluginCatalog(Platforms, Mock.Of<IModelCatalog>(), hosts.Object,
                 new PluginPolicyRegistry(), null!, null!, Mock.Of<IPluginLogSink>(), NullLogger<PluginCatalog>.Instance,
-                Options.Create(new PluginExecutionOptions()), configuration, accounts, taskLogs.Object);
+                Options.Create(new PluginExecutionOptions()),
+                new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance),
+                configuration, accounts, taskLogs.Object);
             typeof(PluginCatalog).GetField("_pluginRoot", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(Catalog, Root);
             Service = new PluginReleaseService(Mock.Of<IHttpClientFactory>(), Catalog);
         }

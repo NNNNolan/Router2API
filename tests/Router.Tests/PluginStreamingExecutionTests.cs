@@ -140,7 +140,8 @@ public sealed class PluginStreamingExecutionTests : IDisposable
         return new PluginAttemptExecutor(accounts.Object, Mock.Of<IProxyStore>(), Mock.Of<IProxySubscriptionService>(),
             new ResourceLeaseManager(), Mock.Of<IProxyPolicyStore>(), Mock.Of<ISharedKeyValueStore>(), factory.Object,
             policies, Mock.Of<IModelMetadataCatalog>(), Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance,
-            _resilience, Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()));
+            _resilience, Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()),
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
     }
 
     private static Account Account() => new() { Id = "account", PluginKey = "test", Platform = "test" };

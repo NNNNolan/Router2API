@@ -219,14 +219,28 @@ public sealed partial class PluginReleaseService(IHttpClientFactory clients, Plu
             if (entry.Length > MaxExtractedBytes - total) throw new InvalidDataException("Plugin archive is too large after extraction.");
             total += entry.Length;
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            await using var input = entry.Open();
-            await using var output = new FileStream(target, FileMode.CreateNew);
-            await CopyBoundedAsync(input, output, entry.Length, token);
-            if (output.Length != entry.Length) throw new InvalidDataException("Plugin archive entry length is invalid.");
+            await using (var input = entry.Open())
+            await using (var output = new FileStream(target, FileMode.CreateNew))
+            {
+                await CopyBoundedAsync(input, output, entry.Length, token);
+                if (output.Length != entry.Length) throw new InvalidDataException("Plugin archive entry length is invalid.");
+            }
+            var mode = (entry.ExternalAttributes >> 16) & 0x1FF;
+            if (mode != 0) ApplyUnixFileMode(target, (UnixFileMode)mode);
         }
         if (!File.Exists(Path.Combine(root, "plugin.json")) && !File.Exists(Path.Combine(root, "package.json")) &&
             !Directory.EnumerateFiles(root, "*.dll", SearchOption.TopDirectoryOnly).Any())
             throw new InvalidDataException("Plugin archive has no manifest or assembly.");
+    }
+
+    internal static UnixFileMode NormalizeUnixFileMode(UnixFileMode mode)
+        => (UnixFileMode)((int)mode & 0x1ED);
+
+    internal static void ApplyUnixFileMode(string path, UnixFileMode mode)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var normalized = NormalizeUnixFileMode(mode);
+        if (normalized != 0) File.SetUnixFileMode(path, normalized);
     }
 
     internal static bool SafeArchivePath(string path)

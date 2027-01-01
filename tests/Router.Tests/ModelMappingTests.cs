@@ -11,6 +11,7 @@ using Router.Contracts.Plugins;
 using Router.Host.Api;
 using Router.Host.Pipeline;
 using Router.Host.Plugins.JavaScript;
+using Router.Host.Plugins.Magpie;
 using Router.Infrastructure.Persistence;
 using Router.Infrastructure.Services;
 
@@ -48,7 +49,8 @@ public sealed class ModelMappingTests : IDisposable
         http.Setup(value => value.CreateDirectClient("upstream")).Returns(() => new HttpClient());
         _executor = new PluginAttemptExecutor(_accounts.Object, Mock.Of<IProxyStore>(), Mock.Of<IProxySubscriptionService>(),
             new ResourceLeaseManager(), Mock.Of<IProxyPolicyStore>(), Mock.Of<ISharedKeyValueStore>(), http.Object, _policies,
-            Mock.Of<IModelMetadataCatalog>(), Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance, _resilience, _options);
+            Mock.Of<IModelMetadataCatalog>(), Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance, _resilience, _options,
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
     }
 
     [TestCleanup]
@@ -233,6 +235,26 @@ public sealed class ModelMappingTests : IDisposable
         await Pipeline().ExecuteAsync(context);
         context.Response!.IsSuccess.Should().BeTrue();
         calls.Should().Equal("b", "b");
+    }
+
+    [TestMethod]
+    public async Task ModelScopeSkippedTargetSwitchesWithoutInvokingOrCoolingItDown()
+    {
+        var calls = new List<string>();
+        Register("a", _ => throw new InvalidOperationException("Filtered target must not be invoked"),
+            allowsModel: _ => false);
+        Register("b", context => { calls.Add(context.Request.Model); return Task.FromResult(Success()); });
+        var mapping = Save([Target("a", 3), Target("b", 0)]);
+        var context = Context();
+
+        await Pipeline().ExecuteAsync(context);
+
+        calls.Should().Equal("real-b");
+        context.SelectedPlatform.Should().Be("b");
+        context.Response!.IsSuccess.Should().BeTrue();
+        context.AttemptDetails.Should().ContainSingle(detail => detail.Outcome == "Skipped" &&
+            detail.Reason!.Contains("model is not enabled for this subscription", StringComparison.Ordinal));
+        _health.GetCooldownUntil(mapping.Id, mapping.Targets[0]).Should().BeNull();
     }
 
     [TestMethod]
@@ -698,11 +720,15 @@ public sealed class ModelMappingTests : IDisposable
     {
         Request = request ?? new AdapterRequest { Model = "ds4" }, TestOverrides = new TestOverrides { AccountId = "account", SkipCooldown = true }
     };
-    private void Register(string plugin, Func<PluginAttemptContext, Task<PluginInvocationResult>> invoke)
+    private void Register(string plugin, Func<PluginAttemptContext, Task<PluginInvocationResult>> invoke,
+        Func<string, bool>? allowsModel = null)
     {
         var terminal = new Mock<IPlatformTerminal>();
         terminal.Setup(value => value.InvokeAsync(It.IsAny<PluginAttemptContext>())).Returns(invoke);
-        _platforms.Register(new(plugin, plugin, plugin, terminal.Object));
+        IPlatformTerminal registration = allowsModel is null
+            ? terminal.Object
+            : new ScopedTerminal(invoke, allowsModel);
+        _platforms.Register(new(plugin, plugin, plugin, registration));
         _policies.Set(plugin, new PluginProxyPolicyBuilder().MaxAttempts(4).Build());
     }
     private RouterPipeline Pipeline()
@@ -725,5 +751,18 @@ public sealed class ModelMappingTests : IDisposable
         yield return new("partial");
         await Task.Yield();
         throw new InvalidOperationException("upstream body broke");
+    }
+
+    private sealed class ScopedTerminal(
+        Func<PluginAttemptContext, Task<PluginInvocationResult>> invoke,
+        Func<string, bool> allowsModel) : IPlatformTerminal, IModelScopeTerminal
+    {
+        public Task<PluginInvocationResult> InvokeAsync(PluginAttemptContext context) => invoke(context);
+        public Task<IReadOnlyList<ModelDescriptor>> GetModelsAsync(ModelQueryContext context, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<ModelDescriptor>>([]);
+        public Task<CredentialValidationResult> ValidateCredentialAsync(Credential credential, CancellationToken cancellationToken)
+            => Task.FromResult(new CredentialValidationResult(false));
+        public Task<bool> AllowsModelAsync(string model, CancellationToken cancellationToken)
+            => Task.FromResult(allowsModel(model));
     }
 }

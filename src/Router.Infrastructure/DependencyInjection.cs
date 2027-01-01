@@ -36,6 +36,7 @@ public static class DependencyInjection
         services.AddSingleton<DatabaseInitializer>();
         services.AddSingleton<RedisKeyValueStore>();
         services.AddSingleton<ISharedKeyValueStore>(sp => sp.GetRequiredService<RedisKeyValueStore>());
+        services.AddSingleton<PluginModelCooldownStore>();
         services.AddSingleton<IProxyPolicyStore, RedisProxyPolicyStore>();
         services.AddSingleton<IAccountService, AccountService>();
         services.AddSingleton<IProxyStore, ProxyStore>();

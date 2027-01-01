@@ -29,6 +29,7 @@ public sealed partial class PluginCatalog(
     IPluginLogSink pluginLogs,
     ILogger<PluginCatalog> logger,
     IOptions<PluginExecutionOptions> executionOptions,
+    PluginModelCooldownStore modelCooldowns,
     IConfiguration? configuration = null,
     IAccountService? accounts = null,
     ITaskLogStore? taskLogs = null) : IPluginCatalog, IAsyncDisposable
@@ -37,6 +38,7 @@ public sealed partial class PluginCatalog(
     private readonly PluginExecutionOptions _execution = executionOptions.Value;
     private readonly IAccountService? _accounts = accounts;
     private readonly ITaskLogStore? _taskLogs = taskLogs;
+    private readonly PluginModelCooldownStore _modelCooldowns = modelCooldowns;
     private readonly IPluginPackageLoader[] _loaders = [new JintPackageLoader(hostFactory), new Magpie.MagpiePageLoader(), new DotNetPackageLoader(hostFactory)];
     private readonly ConcurrentDictionary<string, RuntimePlugin> _plugins = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadLock = new(1, 1);
@@ -1040,7 +1042,7 @@ public sealed partial class PluginCatalog(
     private sealed class TrackedTerminal(
         IPlatformTerminal inner,
         IReadOnlyList<ScheduledTaskRegistration> scheduledTasks)
-        : IPlatformTerminal, IPluginScheduledTaskProvider
+        : IPlatformTerminal, IPluginScheduledTaskProvider, Magpie.IModelScopeTerminal
     {
         private int _inFlight;
         private int _draining;
@@ -1088,6 +1090,11 @@ public sealed partial class PluginCatalog(
             try { return await _inner.GetModelsAsync(context, cancellationToken); }
             finally { Interlocked.Decrement(ref _inFlight); }
         }
+
+        public Task<bool> AllowsModelAsync(string model, CancellationToken cancellationToken)
+            => _inner is Magpie.IModelScopeTerminal scope
+                ? scope.AllowsModelAsync(model, cancellationToken)
+                : Task.FromResult(true);
 
         public async Task<CredentialValidationResult> ValidateCredentialAsync(Credential credential, CancellationToken cancellationToken)
         {

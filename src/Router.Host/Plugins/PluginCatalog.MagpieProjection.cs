@@ -13,9 +13,11 @@ public sealed partial class PluginCatalog
     private const int MaxPluginOptionsBytes = 16 * 1024;
     private readonly SemaphoreSlim _projectionGate = new(1, 1);
     private readonly ConcurrentDictionary<string, long> _optionWrites = new(StringComparer.OrdinalIgnoreCase);
+    private MagpieModelFilterStore? _magpieModelFilters;
     private string? _magpieAddress;
 
     private string MagpieDataRoot => Path.Combine(_pluginRoot, ".magpie");
+    private MagpieModelFilterStore MagpieModelFilters => _magpieModelFilters ??= new(MagpieDataRoot);
     private string MagpieOptionsPath => Path.Combine(MagpieDataRoot, "plugin-options.json");
     private string MagpiePluginsPath => Path.Combine(MagpieDataRoot, "plugins.json");
     private string MagpieAuthPath => Path.Combine(MagpieDataRoot, "plugin-auth.json");

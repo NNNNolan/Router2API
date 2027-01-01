@@ -2,6 +2,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -49,6 +50,7 @@ internal sealed class PluginHostClient : IAsyncDisposable
 
     private readonly Stream _stdin;
     private readonly Process? _process;
+    private readonly ProcessJob? _job;
     private readonly Action<JsonObject> _onEvent;
     internal Func<JsonObject, Task<JsonObject>>? AccountRequest { get; set; }
     private readonly ConcurrentDictionary<long, HostCall> _calls = new();
@@ -63,10 +65,13 @@ internal sealed class PluginHostClient : IAsyncDisposable
     /// <param name="stdout">Where the host's lines are read from.</param>
     /// <param name="onEvent">Told every message without an id: log, toast, auth, signIn, renewing, recovered.</param>
     /// <param name="process">The host process, killed on dispose (null for a test's in-memory host).</param>
-    internal PluginHostClient(Stream stdin, Stream stdout, Action<JsonObject> onEvent, Process? process = null)
+    /// <param name="job">Windows job object owning the process tree, disposed with this client.</param>
+    internal PluginHostClient(Stream stdin, Stream stdout, Action<JsonObject> onEvent, Process? process = null,
+        ProcessJob? job = null)
     {
         _stdin = stdin;
         _process = process;
+        _job = job;
         _onEvent = onEvent;
         _ = Task.Run(() => ReadLoopAsync(stdout));
         _ = Task.Run(WriteLoopAsync);
@@ -90,25 +95,34 @@ internal sealed class PluginHostClient : IAsyncDisposable
         info.ArgumentList.Add(hostJs);
         info.Environment.Clear();
         foreach (var (k, v) in environment) info.Environment[k] = v;
+        info.Environment["ROUTER2API_PLUGIN_PARENT_PID"] =
+            Environment.ProcessId.ToString(CultureInfo.InvariantCulture);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is not null) stderr(e.Data);
         };
         var started = false;
+        ProcessJob? job = null;
         try
         {
+            if (OperatingSystem.IsWindows()) job = ProcessJob.Create();
             started = process.Start();
+            job?.Assign(process);
             process.BeginErrorReadLine();
-            var client = new PluginHostClient(process.StandardInput.BaseStream, process.StandardOutput.BaseStream, onEvent, process);
-            process.Exited += (_, _) => client.Fail($"{ErrHostGone} (it quit with {SafeExitCode(process)})");
+            var client = new PluginHostClient(process.StandardInput.BaseStream, process.StandardOutput.BaseStream,
+                onEvent, process, job);
+            process.Exited += (_, _) => client.ProcessExited();
+            if (process.HasExited) client.ProcessExited();
+            job = null;
             return client;
         }
         catch
         {
+            job?.Dispose();
             using (process)
             {
-                if (started && !process.HasExited) process.Kill(entireProcessTree: false);
+                if (started && !process.HasExited) process.Kill(entireProcessTree: true);
             }
             throw;
         }
@@ -226,15 +240,21 @@ internal sealed class PluginHostClient : IAsyncDisposable
             }
             catch (OperationCanceledException) when (wait.IsCancellationRequested)
             {
-                // 只结束 Bun 宿主；插件拉起的独立守护进程由自身生命周期管理。
-                if (!p.HasExited) p.Kill(entireProcessTree: false);
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
                 await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
             }
         }
         finally
         {
+            _job?.Dispose();
             _process?.Dispose();
         }
+    }
+
+    private void ProcessExited()
+    {
+        _job?.Dispose();
+        Fail($"{ErrHostGone} (it quit with {SafeExitCode(_process)})");
     }
 
     private HostCall Register(bool stream)
@@ -361,7 +381,7 @@ internal sealed class PluginHostClient : IAsyncDisposable
                     Fail($"the plugin host sent a line longer than {MaxWireLine} bytes");
                     try
                     {
-                        _process?.Kill(entireProcessTree: false);
+                        _process?.Kill(entireProcessTree: true);
                     }
                     catch (InvalidOperationException)
                     {
@@ -477,8 +497,9 @@ internal sealed class PluginHostClient : IAsyncDisposable
         foreach (var call in _calls.Values) call.Fail(new PluginHostException(_deadReason));
     }
 
-    private static string SafeExitCode(Process p)
+    private static string SafeExitCode(Process? p)
     {
+        if (p is null) return "no exit code";
         try
         {
             return "exit code " + p.ExitCode;

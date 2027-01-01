@@ -30,6 +30,13 @@ import { Duplex } from "node:stream"
 import tls from "node:tls"
 import { pathToFileURL } from "node:url"
 
+// Windows job objects own the tree; POSIX exits when its host is killed without running disposal.
+const ownerPid = Number(process.env.ROUTER2API_PLUGIN_PARENT_PID)
+if (process.platform !== "win32" && Number.isSafeInteger(ownerPid) && ownerPid > 0) {
+  if (process.ppid !== ownerPid) process.exit(1)
+  else setInterval(() => { if (process.ppid !== ownerPid) process.exit(1) }, 500).unref()
+}
+
 const rpcWrite = process.stdout.write.bind(process.stdout)
 
 // Everything the child writes goes through one ordered queue: a line goes out

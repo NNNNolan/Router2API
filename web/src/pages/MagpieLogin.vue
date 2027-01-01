@@ -33,10 +33,11 @@ const answer = ref('')
 const busy = ref(false)
 const error = ref('')
 const needKey = computed(() => method.value?.type === 'api' && !method.value.keyless && !method.value.keyAsked)
-const link = computed(() => {
-  const url = authorization.value?.url
+function authorizationLink(flow: MagpieAuthorization | null) {
+  const url = flow?.url
   return url && /^https?:\/\//i.test(url) ? url : ''
-})
+}
+const link = computed(() => authorizationLink(authorization.value))
 
 function call<T>(action: string, extra: Record<string, unknown> = {}) {
   const body = { action, provider: selected.value, accountId: props.accountId, method: index.value, inputs: inputs.value, ...extra }
@@ -74,6 +75,18 @@ function reset(provider: string, methodIndex: number) {
   if (method.value) return nextPrompt()
   throw new Error('该平台未提供登录方式')
 }
+async function linkAuthorization(flow: MagpieAuthorization, automatic = false) {
+  try {
+    return await call<{ provider: string; label?: string }>('callback', {
+      session: flow.session,
+      generation: flow.generation,
+      code: flow.method === 'code' ? answer.value : '',
+    })
+  } catch (cause) {
+    if (automatic) authorization.value = null
+    throw cause
+  }
+}
 async function proceed() {
   if (prompt.value) {
     inputs.value[prompt.value.key] = answer.value
@@ -83,12 +96,15 @@ async function proceed() {
   type LinkedAccount = { provider: string; label?: string }
   let account: LinkedAccount
   if (authorization.value) {
-    const { session, generation } = authorization.value
-    account = await call<LinkedAccount>('callback', { session, generation, code: answer.value })
+    account = await linkAuthorization(authorization.value)
   } else if (method.value.type === 'oauth') {
-    authorization.value = await call<MagpieAuthorization>('authorize')
+    const next = await call<MagpieAuthorization>('authorize')
     answer.value = ''
-    return
+    const url = authorizationLink(next)
+    if (url && !next.opened) window.open(url, '_blank', 'noopener,noreferrer')
+    authorization.value = next
+    if (next.method === 'code') return
+    account = await linkAuthorization(next, true)
   } else {
     account = await call<LinkedAccount>('apiKey', { key: answer.value })
   }
@@ -137,7 +153,7 @@ void run(async () => {
       <div class="modal-actions" :class="{ 'is-embedded': embedded }">
         <NButton v-if="!embedded" @click="emit('close')">关闭</NButton>
         <NButton type="primary" :block="embedded" :loading="busy" :disabled="!method || (!prompt && needKey && !answer.trim())" @click="run(proceed)">
-          {{ prompt ? '下一步' : authorization ? '完成授权' : '登录' }}
+          {{ prompt ? '下一步' : authorization ? (authorization.method === 'code' ? '完成授权' : '等待授权中') : '登录' }}
         </NButton>
       </div>
     </div>

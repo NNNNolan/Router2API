@@ -277,7 +277,9 @@ public sealed class JsPluginTests
         var platforms = new PlatformRegistry();
         await using var catalog = new PluginCatalog(platforms, Mock.Of<IModelCatalog>(), hostFactory.Object,
             new PluginPolicyRegistry(), null!, null!, Mock.Of<IPluginLogSink>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<PluginCatalog>.Instance,
-            Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()));
+            Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()),
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<PluginModelCooldownStore>.Instance));
         var load = typeof(PluginCatalog).GetMethod("LoadDirectoryAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         await (Task)load.Invoke(catalog, ["js-test", package.Root, CancellationToken.None])!;
         var first = catalog.Get("js-test")!;
@@ -309,7 +311,9 @@ public sealed class JsPluginTests
         {
             var result = new PluginCatalog(new PlatformRegistry(), Mock.Of<IModelCatalog>(), hostFactory.Object,
                 new PluginPolicyRegistry(), null!, null!, Mock.Of<IPluginLogSink>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<PluginCatalog>.Instance,
-                Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()));
+                Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()),
+                new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(),
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<PluginModelCooldownStore>.Instance));
             // 所有包、停用标记和 staging 都位于本用例拥有的临时目录，不触碰真实插件。
             typeof(PluginCatalog).GetField("_pluginRoot", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(result, Path.GetDirectoryName(package.Root)!);

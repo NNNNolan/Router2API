@@ -151,7 +151,7 @@ public sealed partial class PluginCatalog
         MagpieHost host;
         RuntimePlugin plugin;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromMinutes(3));
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
         await EnterCatalogAsync(token);
         try
         {
@@ -175,7 +175,11 @@ public sealed partial class PluginCatalog
             if (request.Action is "apiKey" or "callback") host.Accounts.LoginPlugin = plugin.Package!.PluginKey;
             return await LoginStepAsync(host, plugin, request, timeout.Token, scope);
         }
-        catch (PluginHostException) { throw new InvalidOperationException("Magpie 登录失败，请检查登录方式或重新开始授权。"); }
+        catch (PluginHostException exception)
+        {
+            throw new InvalidOperationException(
+                LoginFailure(exception.Message, "Magpie 登录失败，请检查登录方式或重新开始授权。"));
+        }
         finally
         {
             host.Accounts.LoginPlugin = null;
@@ -245,13 +249,15 @@ public sealed partial class PluginCatalog
         }
         var result = await client.CallAsync(request.Action, parameters, token);
         if (request.Action == "prompt") return new { prompt = result?["prompt"] };
-        if (result?["ok"]?.GetValue<bool>() != true) throw new InvalidOperationException("提供方未完成授权，请检查输入后重试。");
+        if (result?["ok"]?.GetValue<bool>() != true)
+            throw new InvalidOperationException(
+                LoginFailure(result?["error"]?.ToString(), "提供方未完成授权，请检查输入后重试。"));
         if (request.Action == "authorize")
         {
             var session = result["session"]?.ToString();
             if (string.IsNullOrEmpty(session)) throw new InvalidOperationException("Magpie 未返回授权会话。");
             return new { session = scope?.Sessions?.Issue(host.Generation, session) ?? session, generation = host.Generation, url = result["url"],
-                instructions = result["instructions"], method = result["method"] };
+                instructions = result["instructions"], method = result["method"], opened = result["opened"]?.GetValue<bool>() == true };
         }
 
         var provider = result["provider"]?.ToString();
@@ -261,5 +267,13 @@ public sealed partial class PluginCatalog
             throw new InvalidOperationException("Magpie 返回的账号与平台不匹配。");
         modelCatalog.Invalidate(target.Name);
         return new MagpieLoginLinked(true, provider, result["label"]?.ToString());
+    }
+
+    private static string LoginFailure(string? detail, string fallback)
+    {
+        var text = string.Join(' ', (detail ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (text.Length == 0) return fallback;
+        if (text.Length > 500) text = text[..500];
+        return "Magpie 登录失败：" + text;
     }
 }

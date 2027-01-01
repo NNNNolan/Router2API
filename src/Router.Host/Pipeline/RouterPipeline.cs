@@ -388,6 +388,15 @@ public sealed class RouterPipeline(
                 context.AttemptDetails = details.ToArray();
                 continue;
             }
+            if (registration.Terminal is IModelScopeTerminal scope &&
+                !await scope.AllowsModelAsync(target.Model, context.CancellationToken))
+            {
+                targetStage?.SetResult("filtered");
+                details.Add(new(null, "unbound", null, "Skipped", false,
+                    $"{label}: model is not enabled for this subscription", 0));
+                context.AttemptDetails = details.ToArray();
+                continue;
+            }
             var remaining = budget - stopwatch.Elapsed;
             if (remaining <= TimeSpan.Zero)
             {
@@ -439,6 +448,12 @@ public sealed class RouterPipeline(
                     $"{label}: {result.Attempt.Reason ?? result.Response.Error}", 0));
             context.AttemptDetails = details.ToArray();
             var response = result.Response;
+            if (result.Attempt.Decision?.ReasonCode == "magpie_model_filtered")
+            {
+                targetStage?.SetResult("filtered", response.StatusCode);
+                if (response.Lifetime is { } filteredLifetime) await filteredLifetime.DisposeAsync();
+                continue;
+            }
             targetStage?.SetResult(response.IsSuccess ? "completed" : "failed", response.StatusCode);
             var hasStream = PluginResponseLifetime.HasStream(response);
             var clientInputError = response.StatusCode is 400 or 413 or 415 or 422;

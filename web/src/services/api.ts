@@ -176,7 +176,18 @@ export interface MagpieOption {
 }
 export interface MagpieProvider { id: string; name: string; methods: MagpieMethod[]; options: MagpieOption[] }
 export interface MagpiePrompt { key: string; message: string; messages?: { zh?: string }; placeholder?: string; options?: { label: string; value: string }[] }
-export interface MagpieAuthorization { session: string; generation: string; method: string; url: string; instructions: string }
+export interface MagpieAuthorization {
+  session: string
+  generation: string
+  method: string
+  url: string
+  instructions: string
+  opened: boolean
+}
+export interface MagpieModelFilter { models: string[]; noModels: boolean }
+export interface MagpieModelFilterModel { id: string; name: string; context: number; reasoning: boolean; free: boolean }
+export interface MagpieModelFilterProvider { id: string; name: string; models: MagpieModelFilterModel[]; filter: MagpieModelFilter }
+export interface MagpieModelFilterConfig { pluginKey: string; providers: MagpieModelFilterProvider[] }
 export interface MagpiePublicLoginProvider {
   pluginKey: string
   provider: string
@@ -490,6 +501,13 @@ export const api = {
   installMagpie: (body: MagpieSelection) => request<PluginDescriptor>('/api/admin/magpie/install', { method: 'POST', body }),
   setMagpieOption: (id: string, provider: string, key: string, value: boolean) =>
     request<boolean>('/api/admin/magpie/' + encodeURIComponent(id) + '/option', { method: 'PUT', body: { provider, key, value } }),
+  magpieModelFilters: () => request<Record<string, Record<string, MagpieModelFilter>>>('/api/admin/magpie/model-filters'),
+  magpieModelFilter: (id: string) =>
+    request<MagpieModelFilterConfig>(`/api/admin/magpie/${encodeURIComponent(id)}/model-filter`),
+  setMagpieModelFilter: (id: string, provider: string, models: string[], noModels: boolean) =>
+    request<MagpieModelFilter>(`/api/admin/magpie/${encodeURIComponent(id)}/model-filter`, {
+      method: 'PUT', body: { provider, models, noModels },
+    }),
   magpieLogin: <T>(id: string, body: Record<string, unknown>, signal: AbortSignal) =>
     request<T>(`/api/admin/magpie/${encodeURIComponent(id)}/login`, { method: 'POST', body, signal }),
   magpiePublicLoginProviders: (signal?: AbortSignal) =>

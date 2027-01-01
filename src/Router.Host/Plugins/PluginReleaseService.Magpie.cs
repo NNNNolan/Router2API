@@ -260,9 +260,12 @@ public sealed partial class PluginReleaseService
             total += entry.Length;
             var path = Path.Combine(root, entry.Name[8..]);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await using var file = new FileStream(path, FileMode.CreateNew);
-            if (entry.DataStream is { } data) await CopyBoundedAsync(data, file, entry.Length, token);
-            if (file.Length != entry.Length) throw new InvalidDataException("Magpie 文件长度不匹配。");
+            await using (var file = new FileStream(path, FileMode.CreateNew))
+            {
+                if (entry.DataStream is { } data) await CopyBoundedAsync(data, file, entry.Length, token);
+                if (file.Length != entry.Length) throw new InvalidDataException("Magpie 文件长度不匹配。");
+            }
+            ApplyUnixFileMode(path, entry.Mode);
         }
     }
 }

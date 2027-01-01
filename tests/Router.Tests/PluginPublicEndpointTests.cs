@@ -148,7 +148,8 @@ public sealed class PluginPublicEndpointTests
             _apiKeys = new ApiKeyService(options.Object);
             Catalog = new PluginCatalog(new PlatformRegistry(), Mock.Of<IModelCatalog>(), Mock.Of<IPluginHostFactory>(),
                 new PluginPolicyRegistry(), auth, _apiKeys, Mock.Of<IPluginLogSink>(), NullLogger<PluginCatalog>.Instance,
-                Options.Create(new PluginExecutionOptions()));
+                Options.Create(new PluginExecutionOptions()),
+                new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
             handler ??= context => Task.FromResult(context.Ok(new { ok = true }));
             var endpoints = Methods.Select(method =>
                 new PluginEndpointDefinition("endpoint-test", "endpoint-test", method, "page", policy, handler)).ToArray();

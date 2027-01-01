@@ -11,6 +11,7 @@ import {
   magpieAccountUsable, magpieTotalWindow, magpieUsageKey, magpieUsageLabel, magpieUsagePercent, magpieUsageText,
 } from '@/services/magpieUsage'
 import MagpieLogin from './MagpieLogin.vue'
+import MagpieModelFilterModal from '@/components/MagpieModelFilterModal.vue'
 import MagpieUsagePanel from '@/components/MagpieUsage.vue'
 
 const props = defineProps<{ initialPlugin?: string }>()
@@ -20,6 +21,12 @@ const pluginsQuery = useQuery({ queryKey: ['plugins'], queryFn: api.plugins })
 const platformsQuery = useQuery({ queryKey: ['platforms'], queryFn: api.platforms })
 const pluginOrderQuery = useQuery({ queryKey: ['plugin-order'], queryFn: api.pluginOrder, retry: false })
 const checkinsQuery = useQuery({ queryKey: ['magpie-checkins'], queryFn: api.magpieCheckins, staleTime: 30_000, retry: false })
+const modelFiltersQuery = useQuery({
+  queryKey: ['magpie-model-filters'],
+  queryFn: api.magpieModelFilters,
+  staleTime: 30_000,
+  retry: false,
+})
 const selectedPlugin = ref(props.initialPlugin ?? '')
 const platformFilter = ref('')
 const stateFilter = ref('')
@@ -35,6 +42,7 @@ const usageOverrides = ref<Record<string, boolean>>({})
 const checkinSaving = ref<Record<string, boolean>>({})
 const checkinRunning = ref<Record<string, boolean>>({})
 const showPublicLogin = ref(false)
+const modelFilterPlugin = ref<string | null>(null)
 
 const allPlugins = computed(() => pluginsQuery.data.value ?? [])
 const pluginOrder = computed(() => pluginOrderQuery.data.value?.keys ?? [])
@@ -223,7 +231,8 @@ const filteredAccounts = computed(() => {
     })
 })
 const refreshing = computed(() => pluginsQuery.isFetching.value || platformsQuery.isFetching.value ||
-  checkinsQuery.isFetching.value || accountQueries.value.some(query => query.isFetching) ||
+  checkinsQuery.isFetching.value || modelFiltersQuery.isFetching.value ||
+  accountQueries.value.some(query => query.isFetching) ||
   usageQueries.value.some(query => query.isFetching))
 const editModalOpen = computed({
   get: () => Boolean(editingAccount.value),
@@ -261,6 +270,12 @@ function subscriptionUsageText(pluginKey: string) {
     .map(account => usageState.value.get(account.id)?.data)
   const text = summarizeUsage(usages).map(bucketSummary).filter(Boolean).join(' · ')
   return text || '暂无积分'
+}
+function modelFilterSummary(pluginKey: string) {
+  const filters = Object.values(modelFiltersQuery.data.value?.[pluginKey] ?? {})
+  if (!filters.length || filters.every(filter => filter.models.length === 0 && !filter.noModels)) return '全部模型'
+  if (filters.every(filter => filter.noModels)) return '不输出模型'
+  return `已选 ${filters.reduce((total, filter) => total + filter.models.length, 0)} 项`
 }
 function usageView(account: Account) { return usageState.value.get(account.id) }
 function accountUsageText(account: Account) {
@@ -447,6 +462,17 @@ async function copyPublicLoginUrl() {
 function openPublicLogin() {
   window.open(publicLoginUrl.value, '_blank', 'noopener,noreferrer')
 }
+function openModelFilter(pluginKey: string) {
+  if (!isPluginActive(pluginKey)) { message.warning('请先启用该 Magpie 插件'); return }
+  modelFilterPlugin.value = pluginKey
+}
+async function onModelFilterSaved(pluginKey: string) {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['magpie-model-filters'] }),
+    queryClient.invalidateQueries({ queryKey: ['magpie-model-filter', pluginKey] }),
+    queryClient.invalidateQueries({ queryKey: ['model-plaza'] }),
+  ])
+}
 function reauthorize(account: Account) {
   editingAccount.value = null
   openLogin(account.pluginKey, account.platform, account.id)
@@ -503,7 +529,10 @@ async function deleteAccount(account: Account) {
 }
 function retryAccounts() { void queryClient.invalidateQueries({ queryKey: ['accounts'] }) }
 async function refreshAll() {
-  await Promise.all([pluginsQuery.refetch(), platformsQuery.refetch(), pluginOrderQuery.refetch(), checkinsQuery.refetch()])
+  await Promise.all([
+    pluginsQuery.refetch(), platformsQuery.refetch(), pluginOrderQuery.refetch(),
+    checkinsQuery.refetch(), modelFiltersQuery.refetch(),
+  ])
   await queryClient.invalidateQueries({ queryKey: ['accounts'] })
   await queryClient.invalidateQueries({ queryKey: ['magpie-usage'] })
 }
@@ -619,6 +648,19 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
             <div class="magpie-subscription-platforms">
               <NTag v-for="name in subscriptionPlatformNames(plugin.pluginKey)" :key="name" size="small" :bordered="false">{{ platformDisplay(name) }}</NTag>
               <span v-if="!subscriptionPlatformNames(plugin.pluginKey).length" class="magpie-subscription-muted">暂无平台</span>
+            </div>
+            <div class="magpie-subscription-model-row">
+              <span class="magpie-subscription-model-summary" :title="`输出模型：${modelFilterSummary(plugin.pluginKey)}`">
+                输出模型：<strong>{{ modelFilterSummary(plugin.pluginKey) }}</strong>
+              </span>
+              <NButton
+                size="small"
+                secondary
+                :disabled="plugin.state !== 'Active'"
+                @click.stop="openModelFilter(plugin.pluginKey)"
+              >
+                输出模型
+              </NButton>
             </div>
             <div class="magpie-subscription-foot">
               <div class="magpie-subscription-count"><strong>{{ accountsFor(plugin.pluginKey).length }}</strong><span>个账号</span></div>
@@ -736,6 +778,14 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
     </section>
 
     <MagpieLogin v-if="login" :id="login.id" :initial-platform="login.platform" :account-id="login.accountId" @linked="onLinked" @close="login = null" />
+    <MagpieModelFilterModal
+      v-if="modelFilterPlugin"
+      :show="Boolean(modelFilterPlugin)"
+      :plugin-key="modelFilterPlugin ?? ''"
+      :plugin-name="pluginName(modelFilterPlugin ?? '')"
+      @update:show="show => { if (!show) modelFilterPlugin = null }"
+      @saved="onModelFilterSaved(modelFilterPlugin ?? '')"
+    />
     <NModal v-model:show="showPublicLogin" preset="card" title="公开登录页" style="width: min(520px, calc(100vw - 32px))">
       <div class="plugin-subscribe-form">
         <p class="magpie-public-description">任何能访问 Router2API 的人都可以打开此页面，选择已启用的 Magpie 平台完成登录。登录成功后会显示账号名称并保存到订阅管理，公开页面不展示其他账号、凭据或积分信息。</p>
@@ -802,6 +852,10 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
 .magpie-subscription-title span { color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
 .magpie-subscription-platforms { display: flex; flex-wrap: wrap; gap: 4px; min-height: 0; }
 .magpie-subscription-muted { color: var(--muted); font-size: 12px; }
+.magpie-subscription-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 6px 8px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--surface-subtle); }
+.magpie-subscription-model-summary { min-width: 0; overflow: hidden; color: var(--muted); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.magpie-subscription-model-summary strong { margin-left: 2px; color: var(--text); font-weight: 600; }
+.magpie-subscription-model-row .n-button { flex: none; }
 .magpie-subscription-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .magpie-subscription-count { display: flex; align-items: baseline; gap: 4px; flex: none; color: var(--muted); font-size: 12px; }
 .magpie-subscription-count strong { color: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; }

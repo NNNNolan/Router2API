@@ -169,14 +169,40 @@ internal sealed class MagpieHost(
     internal static Dictionary<string, string> BuildEnvironment(string data, string? address)
     {
         var env = new Dictionary<string, string>();
-        foreach (var key in new[] { "PATH", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LANG", "TZ", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA" })
+        foreach (var key in new[]
+        {
+            "PATH", "PATHEXT", "SystemRoot", "WINDIR", "SYSTEMDRIVE", "ComSpec",
+            "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+            "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA",
+            "USERNAME", "USER", "LOGNAME", "SHELL",
+            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            "XINGCHI_BROWSER", "XINGCHI_PROFILE",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"
+        })
             if (Environment.GetEnvironmentVariable(key) is { } value) env[key] = value;
+        MapEnvironment(env, "MAGPIE_HTTPS_PROXY", "MAGPIE_HTTPS_PROXY", "HTTPS_PROXY", "https_proxy");
+        MapEnvironment(env, "MAGPIE_HTTP_PROXY", "MAGPIE_HTTP_PROXY", "HTTP_PROXY", "http_proxy");
+        MapEnvironment(env, "MAGPIE_ALL_PROXY", "MAGPIE_ALL_PROXY", "ALL_PROXY", "all_proxy");
+        MapEnvironment(env, "MAGPIE_NO_PROXY", "MAGPIE_NO_PROXY", "NO_PROXY", "no_proxy");
+        if (!OperatingSystem.IsWindows()) env["PWD"] = Path.GetFullPath(data);
         env["MAGPIE_CONFIG_DIR"] = data;
         env["WB_CONFIG_DIR"] = data;
         env["MAGPIE_FINGERPRINT_DATA_DIR"] = Path.Combine(data, "fingerprint");
         if (!string.IsNullOrWhiteSpace(address)) env["MAGPIE_ADDR"] = address;
         if (!string.IsNullOrWhiteSpace(address)) env["MAGPIE_FINGERPRINT_GATEWAY"] = $"http://{address}";
         return env;
+    }
+
+    private static void MapEnvironment(Dictionary<string, string> env, string target, params string[] sources)
+    {
+        foreach (var source in sources)
+            if (Environment.GetEnvironmentVariable(source) is { Length: > 0 } value)
+            {
+                env[target] = value;
+                return;
+            }
     }
 
     private static JsonArray CopyArray(JsonNode? value) =>

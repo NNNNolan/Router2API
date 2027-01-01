@@ -41,9 +41,9 @@ dotnet build Router2API.slnx --disable-build-servers -m:1 -p:ConcurrentBuild=fal
 
 ### 宿主版本
 
-当前源码默认版本为 **2.0.8**，在 `src/Router.Host/Router.Host.csproj` 的 `Version` 中维护。管理后台通过需管理员会话的 `GET /api/admin/version` 读取实际运行的宿主版本，并显示在桌面侧栏和移动端菜单底部；前端不再写死版本号。
+当前源码默认版本为 **2.2.6**，在 `src/Router.Host/Router.Host.csproj` 的 `Version` 中维护。管理后台通过需管理员会话的 `GET /api/admin/version` 读取实际运行的宿主版本，并显示在桌面侧栏和移动端菜单底部；前端不再写死版本号。
 
-Docker Release 构建会将 tag 对应版本通过 `HOST_VERSION` 构建参数写入宿主。手动构建可用 `-p:HostVersion=2.0.8`，手动 Docker 构建可用 `--build-arg HOST_VERSION=2.0.8`；未指定时使用源码默认值。该版本独立于 Contracts 和插件版本，只有更换并启动新宿主后，页面才会显示新版本。
+Docker Release 构建会将 tag 对应版本通过 `HOST_VERSION` 构建参数写入宿主。手动构建可用 `-p:HostVersion=2.2.6`，手动 Docker 构建可用 `--build-arg HOST_VERSION=2.2.6`；未指定时使用源码默认值。该版本独立于 Contracts 和插件版本，只有更换并启动新宿主后，页面才会显示新版本。
 
 2.0.8 面向长时间推理与超大上下文的插件代理：JS 插件 `attemptTimeoutSeconds` 与 `ctx.http.open` 的 `timeoutMs` 上限放宽到 300 秒（单次尝试建立响应仍受总 setup 预算约束），桥接输入上限 16 MiB、单次外发请求体上限 4 MiB，超限返回 413 而不记为插件故障；JS 引擎内存预算提升到 128 MiB 以容纳大输入解析。请求日志新增 `Cancelled` 标记：流式响应确认送达完成标记（如 `data: [DONE]`）后的调用方断开不再误记为取消。
 
@@ -260,6 +260,8 @@ docker logs -f router2api
 | Redis 命名卷 `router2api-redis`（Compose 会添加项目前缀） | `/data`（Redis 容器） | Redis 持久化数据 |
 
 首次启动会生成 `volumes/Config/Config.json`，其中已有的同名配置项优先于环境变量。业务库和默认日志库都位于持久化的 `/app/data` 中。更新容器时保留上述目录和数据卷，直接使用 `docker run` 时也应沿用相同的工作目录。镜像只包含宿主；启动后可按[安装插件](#安装插件)添加提供方插件。
+
+容器运行时采用 glibc 的 Ubuntu Noble 基线，预装 Bun、Node/npm/npx、Python/python3、uv/uvx、Bash、curl 和 util-linux `flock`，满足 Magpie 插件安装的通用 CLI 与原生模块运行需要。所有插件的 `HOME`/XDG 目录统一位于持久化的 `/app/data/magpie-home`，`$XDG_CONFIG_HOME/magpie` 会自动链接到 `/app/plugins/.magpie`；因此无需按插件配置专用目录，重建容器后账号和插件工具状态仍可保留。依赖 Windows/macOS 桌面程序、图形界面或浏览器本机回调的插件仍需提供 Linux 兼容发行包。
 
 ### 更新镜像
 

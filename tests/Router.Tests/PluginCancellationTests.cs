@@ -86,6 +86,7 @@ public sealed class PluginCancellationTests : IDisposable
         return new PluginAttemptExecutor(accounts.Object, Mock.Of<IProxyStore>(), Mock.Of<IProxySubscriptionService>(),
             new ResourceLeaseManager(), Mock.Of<IProxyPolicyStore>(), Mock.Of<ISharedKeyValueStore>(), factory.Object,
             policies, Mock.Of<IModelMetadataCatalog>(), sink, NullLogger<PluginAttemptExecutor>.Instance,
-            _resilience, Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()));
+            _resilience, Microsoft.Extensions.Options.Options.Create(new PluginExecutionOptions()),
+            new PluginModelCooldownStore(Mock.Of<ISharedKeyValueStore>(), NullLogger<PluginModelCooldownStore>.Instance));
     }
 }

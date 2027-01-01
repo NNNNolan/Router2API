@@ -85,6 +85,9 @@ internal static class MagpieBun
             await using (var input = entry.Open())
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 await input.CopyToAsync(output, token);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
             try { File.Move(temporary, path); }
             catch (IOException) when (File.Exists(path)) { /* 另一个宿主已发布相同版本。 */ }
             return path;
