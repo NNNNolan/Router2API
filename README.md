@@ -41,9 +41,9 @@ dotnet build Router2API.slnx --disable-build-servers -m:1 -p:ConcurrentBuild=fal
 
 ### 宿主版本
 
-当前源码默认版本为 **2.2.6**，在 `src/Router.Host/Router.Host.csproj` 的 `Version` 中维护。管理后台通过需管理员会话的 `GET /api/admin/version` 读取实际运行的宿主版本，并显示在桌面侧栏和移动端菜单底部；前端不再写死版本号。
+当前源码默认版本为 **2.2.7**，在 `src/Router.Host/Router.Host.csproj` 的 `Version` 中维护。管理后台通过需管理员会话的 `GET /api/admin/version` 读取实际运行的宿主版本，并显示在桌面侧栏和移动端菜单底部；前端不再写死版本号。
 
-Docker Release 构建会将 tag 对应版本通过 `HOST_VERSION` 构建参数写入宿主。手动构建可用 `-p:HostVersion=2.2.6`，手动 Docker 构建可用 `--build-arg HOST_VERSION=2.2.6`；未指定时使用源码默认值。该版本独立于 Contracts 和插件版本，只有更换并启动新宿主后，页面才会显示新版本。
+Docker Release 构建会将 tag 对应版本通过 `HOST_VERSION` 构建参数写入宿主。手动构建可用 `-p:HostVersion=2.2.7`，手动 Docker 构建可用 `--build-arg HOST_VERSION=2.2.7`；未指定时使用源码默认值。该版本独立于 Contracts 和插件版本，只有更换并启动新宿主后，页面才会显示新版本。
 
 2.0.8 面向长时间推理与超大上下文的插件代理：JS 插件 `attemptTimeoutSeconds` 与 `ctx.http.open` 的 `timeoutMs` 上限放宽到 300 秒（单次尝试建立响应仍受总 setup 预算约束），桥接输入上限 16 MiB、单次外发请求体上限 4 MiB，超限返回 413 而不记为插件故障；JS 引擎内存预算提升到 128 MiB 以容纳大输入解析。请求日志新增 `Cancelled` 标记：流式响应确认送达完成标记（如 `data: [DONE]`）后的调用方断开不再误记为取消。
 

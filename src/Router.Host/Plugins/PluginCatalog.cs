@@ -1042,7 +1042,7 @@ public sealed partial class PluginCatalog(
     private sealed class TrackedTerminal(
         IPlatformTerminal inner,
         IReadOnlyList<ScheduledTaskRegistration> scheduledTasks)
-        : IPlatformTerminal, IPluginScheduledTaskProvider, Magpie.IModelScopeTerminal
+        : IPlatformTerminal, IPluginScheduledTaskProvider, Magpie.IModelScopeTerminal, IPluginModelCooldownTerminal
     {
         private int _inFlight;
         private int _draining;
@@ -1052,6 +1052,8 @@ public sealed partial class PluginCatalog(
 
         public IReadOnlyList<string> CredentialKinds { get; } = GetDeclaredCredentialKinds(inner);
         public bool IsMagpie => _inner is Magpie.MagpiePlatformTerminal;
+        bool IPluginModelCooldownTerminal.SupportsModelCooldown
+            => _inner is IPluginModelCooldownTerminal { SupportsModelCooldown: true };
 
         public int InFlight => Volatile.Read(ref _inFlight);
 

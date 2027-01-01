@@ -6,7 +6,10 @@ using Router.Contracts.Host;
 
 namespace Router.Infrastructure.Services;
 
-internal interface IPluginModelCooldownTerminal;
+internal interface IPluginModelCooldownTerminal
+{
+    bool SupportsModelCooldown => true;
+}
 
 /// <summary>按插件、平台、模型和账号隔离的短期冷却，不改变账号本身的可用状态。</summary>
 public sealed class PluginModelCooldownStore(

@@ -73,7 +73,7 @@ public sealed class PluginAttemptExecutor(
         using var invocation = new PluginInvocationScope(policyOptions, executionOptions.Value, cancellationToken, setupBudget);
         var resilienceContext = ResilienceContextPool.Shared.Get(invocation.Token);
         resilienceContext.Properties.Set(PluginResiliencePipelines.AttemptRetries, Math.Clamp(policyOptions.MaxAttempts - 1, 0, 34));
-        var supportsModelCooldown = terminal is IPluginModelCooldownTerminal;
+        var supportsModelCooldown = SupportsModelCooldown(terminal);
         PluginInvocationResult? lastRetryableFailure = null;
         var attemptNumber = 0;
 
@@ -292,7 +292,7 @@ public sealed class PluginAttemptExecutor(
         CancellationToken cancellationToken)
     {
         IReadOnlyList<Account> accountCandidates;
-        var includeModelCooldowns = terminal is IPluginModelCooldownTerminal && overrides?.SkipCooldown != true;
+        var includeModelCooldowns = SupportsModelCooldown(terminal) && overrides?.SkipCooldown != true;
         using (var stage = RequestTrace.Measure("account.selection", pluginKey, platformName, request.Model))
         {
             accountCandidates = await GetAccountsAsync(
@@ -749,6 +749,9 @@ public sealed class PluginAttemptExecutor(
             }
         };
     }
+
+    private static bool SupportsModelCooldown(IPlatformTerminal terminal)
+        => terminal is IPluginModelCooldownTerminal { SupportsModelCooldown: true };
 
     private async Task ApplyAccountDecisionAsync(
         string pluginKey,

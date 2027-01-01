@@ -205,6 +205,59 @@ public sealed class MagpieRetryTests
     }
 
     [TestMethod]
+    public async Task RateLimitedModelSwitchesAccountThroughTrackedTerminal()
+    {
+        var accounts = new Mock<IAccountService>();
+        accounts.Setup(service => service.QueryAsync(It.IsAny<AccountQuery>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((AccountQuery query, CancellationToken _) =>
+                new PagedResult<Account>([Account("a"), Account("b")], query.Page, query.PageSize, 2));
+        var shared = new Mock<ISharedKeyValueStore>();
+        shared.SetupGet(store => store.IsConfigured).Returns(false);
+        var cooldowns = new PluginModelCooldownStore(shared.Object, NullLogger<PluginModelCooldownStore>.Instance);
+        var seen = new List<(string Account, string Model)>();
+        var inner = new ModelCooldownTerminal(async context =>
+        {
+            seen.Add((context.Account.Id, context.Request.Model));
+            if (context.Account.Id == "a" && context.Request.Model == "m1")
+            {
+                using var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                response.Headers.RetryAfter = new(TimeSpan.FromSeconds(90));
+                return await MagpiePlatformTerminal.ReadResponseAsync(
+                    response, context, TimeSpan.FromMinutes(1), cooldowns, collectStream: false);
+            }
+            return new PluginInvocationResult(
+                new AdapterResponse { StatusCode = 200, Completion = new(context.Request.Model, "ok") },
+                new PluginAttemptDecision { FailureKind = PluginFailureKind.None, ReasonCode = "success" }.ToResult(200));
+        });
+        var tracked = WrapTerminal(inner);
+        ((IPluginModelCooldownTerminal)tracked).SupportsModelCooldown.Should().BeTrue();
+        var policies = new PluginPolicyRegistry();
+        policies.Set("magpie-test", "workbuddy", PluginProxyPolicy.Default, new(null, null, null));
+        var http = new Mock<IProxyHttpClientFactory>();
+        http.Setup(factory => factory.CreateDirectClient("upstream")).Returns(() => new HttpClient());
+        using var resilience = new PluginResiliencePipelines();
+        var executor = new PluginAttemptExecutor(
+            accounts.Object, Mock.Of<IProxyStore>(), Mock.Of<IProxySubscriptionService>(), new ResourceLeaseManager(),
+            Mock.Of<IProxyPolicyStore>(), shared.Object, http.Object, policies, Mock.Of<IModelMetadataCatalog>(),
+            Mock.Of<IPluginLogSink>(), NullLogger<PluginAttemptExecutor>.Instance, resilience,
+            Options.Create(new PluginExecutionOptions()), cooldowns);
+
+        var result = await executor.ExecuteAsync(
+            "magpie-test", "workbuddy", tracked, new AdapterRequest { Model = "m1" }, "trace-tracked", null);
+
+        result.Response.IsSuccess.Should().BeTrue();
+        seen.Should().Equal(("a", "m1"), ("b", "m1"));
+    }
+
+    [TestMethod]
+    public void TrackedTerminalDoesNotClaimModelCooldownForOrdinaryPlugins()
+    {
+        var tracked = WrapTerminal(Mock.Of<IPlatformTerminal>());
+
+        ((IPluginModelCooldownTerminal)tracked).SupportsModelCooldown.Should().BeFalse();
+    }
+
+    [TestMethod]
     public async Task SingleAccountRateLimitReturnsOriginalUpstreamFailure()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "test-data", $"magpie-single-cooldown-{Guid.NewGuid():N}.db");
@@ -311,6 +364,14 @@ public sealed class MagpieRetryTests
         Platform = "workbuddy",
         Credential = new ApiKeyCredential("test")
     };
+
+    private static IPlatformTerminal WrapTerminal(IPlatformTerminal terminal)
+    {
+        var type = typeof(PluginCatalog).GetNestedType("TrackedTerminal", System.Reflection.BindingFlags.NonPublic)!;
+        return (IPlatformTerminal)Activator.CreateInstance(
+            type, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+            binder: null, args: [terminal, Array.Empty<ScheduledTaskRegistration>()], culture: null)!;
+    }
 
     private sealed class ModelCooldownTerminal(
         Func<PluginAttemptContext, Task<PluginInvocationResult>> invoke) : IPlatformTerminal, IPluginModelCooldownTerminal
