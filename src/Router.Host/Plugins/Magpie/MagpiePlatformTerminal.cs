@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text;
 using Router.Contracts.Domain;
 using Router.Contracts.Pipeline;
 using Router.Contracts.Plugins;
@@ -25,6 +26,8 @@ internal sealed class MagpiePlatformTerminal(
     private static readonly TimeSpan DefaultCooldown = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan MinimumCooldown = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaximumCooldown = TimeSpan.FromDays(30);
+    private static readonly string[] TextEndpoints =
+        ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
 
     public async Task<bool> AllowsModelAsync(string model, CancellationToken cancellationToken)
         => (await modelFilters.GetAsync(pluginKey, platform, cancellationToken)).Allows(model);
@@ -52,7 +55,9 @@ internal sealed class MagpiePlatformTerminal(
         if (!string.IsNullOrWhiteSpace(provider["listError"]?.ToString()))
             throw new InvalidOperationException("Magpie 上游模型查询失败，请检查登录状态和网络。");
         var filter = await modelFilters.GetAsync(pluginKey, platform, cancellationToken);
-        return ApplyFilter(provider["models"]!.AsArray().OfType<JsonObject>().Select(Describe), filter);
+        var providerNpm = provider["npm"]?.ToString();
+        return ApplyFilter(provider["models"]!.AsArray().OfType<JsonObject>()
+            .Select(model => Describe(model, providerNpm)), filter);
     }
 
     internal static IReadOnlyList<ModelDescriptor> ApplyFilter(IEnumerable<ModelDescriptor> models, MagpieModelFilter filter)
@@ -66,27 +71,67 @@ internal sealed class MagpiePlatformTerminal(
             .ToArray();
     }
 
-    private static ModelDescriptor Describe(JsonObject m) => new(
+    private static ModelDescriptor Describe(JsonObject m, string? providerNpm) => new(
             m["id"]!.GetValue<string>(), (m["name"] ?? m["id"])!.GetValue<string>(), m["context"]?.GetValue<int>() ?? 0,
             InputLimit: m["input"]?.GetValue<int>() ?? 0, OutputLimit: m["output"]?.GetValue<int>() ?? 0,
             SupportsReasoning: m["reasoning"]?.GetValue<bool>() == true)
         {
-            PreferredEndpoint = PreferredEndpoint(m),
+            PreferredEndpoint = PreferredEndpoint(m, providerNpm),
             IsFree = m["free"]?.GetValue<bool>() == true
         };
 
-    private static string? PreferredEndpoint(JsonObject model)
+    private static string? PreferredEndpoint(JsonObject? model, string? providerNpm = null)
     {
+        if (model is null) return null;
         if (model["outputs"] is JsonArray outputs && outputs.Count == 1 && outputs[0]?.ToString() == "audio")
             return "/v1/audio/speech";
-        return model["npm"]?.ToString() switch
+        return EndpointForNpm(model["npm"]?.ToString())
+            ?? EndpointForNpm(model["provider"]?["npm"]?.ToString())
+            ?? EndpointForNpm(providerNpm);
+    }
+
+    internal static string ResolveUpstreamEndpoint(
+        JsonObject? model,
+        string? providerNpm,
+        string requestedEndpoint)
+    {
+        var preferred = PreferredEndpoint(model, providerNpm);
+        if (preferred is null || preferred == "/v1/audio/speech") return preferred ?? requestedEndpoint;
+
+        var supported = new HashSet<string>(StringComparer.Ordinal) { preferred };
+        AddEndpoint(supported, model?["npm"]?.ToString());
+        AddEndpoint(supported, model?["provider"]?["npm"]?.ToString());
+        if (model?["also"] is JsonArray also)
+            foreach (var item in also)
+                AddEndpoint(supported, item?.ToString());
+        return supported.Contains(requestedEndpoint) ? requestedEndpoint : preferred;
+    }
+
+    private static void AddEndpoint(HashSet<string> endpoints, string? npm)
+    {
+        if (EndpointForNpm(npm) is { } endpoint) endpoints.Add(endpoint);
+    }
+
+    internal static string? NpmForEndpoint(JsonObject? model, string? providerNpm, string endpoint)
+    {
+        var candidates = new List<string?>
+        {
+            model?["npm"]?.ToString(),
+            model?["provider"]?["npm"]?.ToString()
+        };
+        if (model?["also"] is JsonArray also)
+            candidates.AddRange(also.Select(item => item?.ToString()));
+        candidates.Add(providerNpm);
+        return candidates.FirstOrDefault(npm => EndpointForNpm(npm) == endpoint);
+    }
+
+    private static string? EndpointForNpm(string? npm) => npm switch
         {
             "@ai-sdk/anthropic" => "/v1/messages",
             "@ai-sdk/openai-compatible" => "/v1/chat/completions",
             "@ai-sdk/openai" => "/v1/responses",
             _ => null
         };
-    }
 
     public async Task<PluginInvocationResult> InvokeAsync(PluginAttemptContext context)
     {
@@ -104,16 +149,24 @@ internal sealed class MagpiePlatformTerminal(
             if (context.Account.Credential is not MagpieCredential || !HasAccount(provider, key))
                 return Error(401, "Magpie 账号未关联，请重新登录。");
             var model = provider["models"]!.AsArray().OfType<JsonObject>().FirstOrDefault(m => m["id"]?.ToString() == request.Model);
-            // 这些提供方的模型只接受各自声明的原生协议，调用方换端点不会得到转换。
-            var nativeProtocolOnly = platform is "workbuddy" or "workbuddy-ai" or "opencode-zen-free";
-            if (nativeProtocolOnly && model is not null && PreferredEndpoint(model) is { } expected && request.Endpoint != expected)
-                return Error(400, $"该模型请使用 {expected} 端点。");
-            // WorkBuddy 两个站点的文本模型都只接受流式请求，具体协议由模型声明。
-            var workBuddy = platform is "workbuddy" or "workbuddy-ai";
-            var collectStream = workBuddy && !request.Stream && request.Endpoint is "/v1/chat/completions" or "/v1/messages";
             var upstream = model?["apiId"]?.ToString();
             if (string.IsNullOrWhiteSpace(upstream)) upstream = request.Model;
-            var npm = (model?["npm"] ?? provider["npm"])?.ToString();
+            var providerNpm = provider["npm"]?.ToString();
+            var targetEndpoint = ResolveUpstreamEndpoint(model, providerNpm, request.Endpoint);
+            if (targetEndpoint == "/v1/audio/speech" && request.Endpoint != targetEndpoint)
+                return Error(400, "音频模型只支持 /v1/audio/speech 端点。");
+            if (request.Endpoint == "/v1/audio/speech" && targetEndpoint != request.Endpoint)
+                return Error(400, "当前模型不支持 /v1/audio/speech 端点。");
+            var convert = targetEndpoint != request.Endpoint;
+            if (convert && !TextEndpoints.Contains(targetEndpoint))
+                return Error(400, $"Magpie 模型声明的端点 {targetEndpoint} 暂不支持自动转换。");
+
+            // WorkBuddy 两个站点的文本模型都只接受流式请求，具体协议由模型声明。
+            var workBuddy = platform is "workbuddy" or "workbuddy-ai";
+            var upstreamStream = request.Stream || (workBuddy && TextEndpoints.Contains(targetEndpoint));
+            var collectStream = !request.Stream && workBuddy && TextEndpoints.Contains(request.Endpoint);
+            var npm = NpmForEndpoint(model, providerNpm, targetEndpoint)
+                ?? (model?["npm"] ?? model?["provider"]?["npm"] ?? provider["npm"])?.ToString();
             var proxy = await ((PluginHttpClient)context.HttpClient).BindExternalTransportAsync(token);
             var client = await host.ClientAsync(token);
             var loader = await client.CallAsync("load", new JsonObject
@@ -124,15 +177,34 @@ internal sealed class MagpiePlatformTerminal(
                 .Select(n => n?.ToString()).FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http"))
                 return Error(502, "Magpie 提供方未返回有效的上游地址。");
-            var url = endpoint!.TrimEnd('/') + request.Endpoint[3..];
+            var url = endpoint!.TrimEnd('/') + targetEndpoint[3..];
             var headers = new Dictionary<string, string> { ["content-type"] = "application/json" };
-            if (request.Endpoint == "/v1/messages") headers["anthropic-version"] = "2023-06-01";
-            var body = JsonSerializer.SerializeToNode(original)!.AsObject();
-            body["model"] = upstream;
-            if (collectStream) body["stream"] = true;
+            if (targetEndpoint == "/v1/messages") headers["anthropic-version"] = "2023-06-01";
+            JsonObject body;
+            if (convert)
+            {
+                try
+                {
+                    body = MagpieProtocolRequest.Build(
+                        request, upstream, targetEndpoint, upstreamStream,
+                        model?["output"]?.GetValue<int>() ?? 0);
+                }
+                catch (Exception exception) when (exception is NotSupportedException or JsonException or InvalidOperationException or FormatException)
+                {
+                    return Error(400, exception.Message);
+                }
+            }
+            else
+            {
+                body = JsonSerializer.SerializeToNode(original)!.AsObject();
+                body["model"] = upstream;
+                if (upstreamStream) body["stream"] = true;
+            }
             var response = await client.FetchAsync(new HostFetchRequest(platform, key, upstream, npm, url, "POST",
                 headers, JsonSerializer.SerializeToUtf8Bytes(body), null, proxy), token);
-            return await ReadResponseAsync(response, context, idle, modelCooldowns, collectStream);
+            return await ReadResponseAsync(
+                response, context, idle, modelCooldowns, collectStream,
+                convert ? targetEndpoint : null);
         }
         catch (PluginHostException) { return Error(502, "Magpie 请求失败，请检查运行时及提供方账号。"); }
     }
@@ -142,10 +214,12 @@ internal sealed class MagpiePlatformTerminal(
         PluginAttemptContext context,
         TimeSpan idle,
         PluginModelCooldownStore modelCooldowns,
-        bool collectStream)
+        bool collectStream,
+        string? upstreamEndpoint = null)
     {
         var source = new JsHttpSource(response, null, null, CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken), idle);
         var transferred = false;
+        var convert = upstreamEndpoint is not null && upstreamEndpoint != context.Request.Endpoint;
         try
         {
             var status = source.StatusCode;
@@ -156,11 +230,41 @@ internal sealed class MagpiePlatformTerminal(
                     context.PluginKey, context.PlatformName, context.Request.Model, context.Account.Id,
                     now.Add(modelCooldown), action.Decision.ReasonCode, context.CancellationToken);
             var attempt = action.Decision.ToResult(status);
-            if (response.IsSuccessStatusCode && (context.Request.Stream ||
-                string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase)))
+            if (convert && !response.IsSuccessStatusCode)
+            {
+                var errorBody = await source.ReadBufferAsync(32 << 20, context.CancellationToken);
+                return ConvertedError(errorBody, status, attempt);
+            }
+            var eventStream = string.Equals(
+                response.Content.Headers.ContentType?.MediaType, "text/event-stream",
+                StringComparison.OrdinalIgnoreCase);
+            if (response.IsSuccessStatusCode && (eventStream || (!convert && context.Request.Stream)))
             {
                 context.NotifyUpstreamResponseStarted?.Invoke();
                 var stream = await source.OpenStreamAsync(context.CancellationToken);
+                if (convert)
+                {
+                    if (context.Request.Stream)
+                    {
+                        var transformed = PluginResponseLifetime.Ensure(new AdapterResponse
+                        {
+                            StatusCode = status,
+                            IsStreaming = true,
+                            Stream = MagpieProtocolResponse.ReadChunksAsync(
+                                stream, upstreamEndpoint!, context.Request.Model, idle, context.CancellationToken)
+                        });
+                        ((PluginResponseLifetime)transformed.Lifetime!).AddResource(() =>
+                        {
+                            source.Dispose();
+                            return ValueTask.CompletedTask;
+                        });
+                        transferred = true;
+                        return new(transformed, attempt);
+                    }
+                    var completion = await MagpieProtocolResponse.ReadCompletionAsync(
+                        stream, upstreamEndpoint!, context.Request.Model, idle, context.CancellationToken);
+                    return new(new AdapterResponse { StatusCode = status, Completion = completion }, attempt);
+                }
                 if (collectStream)
                 {
                     var completion = await MagpieCompletion.ReadAsync(stream, context.Request, idle, context.CancellationToken);
@@ -176,18 +280,71 @@ internal sealed class MagpiePlatformTerminal(
                 return new(raw, attempt);
             }
             var bytes = await source.ReadBufferAsync(32 << 20, context.CancellationToken);
+            if (convert)
+            {
+                var completion = MagpieProtocolResponse.ParseJson(bytes, upstreamEndpoint!, context.Request.Model);
+                if (context.Request.Stream)
+                {
+                    context.NotifyUpstreamResponseStarted?.Invoke();
+                    return new(PluginResponseLifetime.Ensure(new AdapterResponse
+                    {
+                        StatusCode = status,
+                        IsStreaming = true,
+                        Stream = MagpieProtocolResponse.CompletionChunks(completion, context.CancellationToken)
+                    }), attempt);
+                }
+                return new(new AdapterResponse { StatusCode = status, Completion = completion }, attempt);
+            }
             return new(new AdapterResponse
             {
                 StatusCode = status, IsRawPassthrough = true, RawContent = bytes, ContentType = source.ContentType
             }, attempt);
         }
-        catch (InvalidDataException e) when (collectStream) { return Error(502, e.Message); }
-        catch (Exception e) when (collectStream && e is IOException or JsonException or InvalidOperationException or FormatException or System.Text.DecoderFallbackException)
+        catch (InvalidDataException e) when (collectStream || convert) { return Error(502, e.Message); }
+        catch (Exception e) when ((collectStream || convert) &&
+            e is IOException or JsonException or InvalidOperationException or FormatException or DecoderFallbackException or TimeoutException)
         {
             return Error(502, "Magpie 上游流式响应中断或格式无效。");
         }
         finally { if (!transferred) source.Dispose(); }
     }
+
+    private static PluginInvocationResult ConvertedError(
+        byte[] body,
+        int status,
+        PluginAttemptResult attempt)
+    {
+        string? message = null;
+        string? errorType = null;
+        try
+        {
+            if (JsonNode.Parse(body) is JsonObject root)
+            {
+                var error = root["error"] as JsonObject ?? root["response"]?["error"] as JsonObject ?? root;
+                message = StringValue(error["message"]);
+                errorType = StringValue(error["type"]) ?? StringValue(error["code"]);
+            }
+        }
+        catch (JsonException)
+        {
+            // 非 JSON 错误正文仍按当前调用协议返回，不把上游原始协议泄漏给客户端。
+        }
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            var text = Encoding.UTF8.GetString(body).Trim();
+            message = text.Length == 0 ? $"Magpie 上游返回 HTTP {status}。" : text;
+        }
+        if (message.Length > 2048) message = message[..2048];
+        return new(new AdapterResponse
+        {
+            StatusCode = status,
+            Error = message,
+            ErrorType = string.IsNullOrWhiteSpace(errorType) ? "upstream_error" : errorType
+        }, attempt);
+    }
+
+    private static string? StringValue(JsonNode? value)
+        => value is JsonValue scalar && scalar.TryGetValue<string>(out var text) ? text : null;
 
     private static PluginInvocationResult Error(int status, string message) =>
         new(new AdapterResponse { StatusCode = status, Error = message },

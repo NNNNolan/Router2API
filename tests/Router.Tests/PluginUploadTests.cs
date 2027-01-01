@@ -1482,7 +1482,8 @@ public sealed class PluginUploadTests
                       if (!body.stream || url !== 'https://test.invalid' + path || !body.messages?.length ||
                           (native && (!body.max_tokens || !init.headers.get('anthropic-version'))))
                         return Response.json({error:'请求内容不合法'}, {status:400})
-                      const prompt = body.messages[0].content
+                      const content = body.messages[0].content
+                      const prompt = Array.isArray(content) ? content.map(part => part.text ?? '').join('') : content
                       if (prompt === 'forbidden') return Response.json({error:'forbidden'}, {status:403})
                       const frames = native ? [
                         {type:'message_start', message:{usage:{input_tokens:2}}},
@@ -1516,11 +1517,13 @@ public sealed class PluginUploadTests
         await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
         async Task<AdapterResponse> Send(string model, TestEndpoint endpoint, string prompt = "你好", bool stream = false)
         {
-            var payload = new Dictionary<string, object>
-            {
-                ["model"] = "workbuddy/" + model, ["stream"] = stream,
-                ["messages"] = new[] { new { role = "user", content = prompt } }
-            };
+            Dictionary<string, object> payload = endpoint == TestEndpoint.Responses
+                ? new() { ["model"] = "workbuddy/" + model, ["stream"] = stream, ["input"] = prompt }
+                : new()
+                {
+                    ["model"] = "workbuddy/" + model, ["stream"] = stream,
+                    ["messages"] = new[] { new { role = "user", content = prompt } }
+                };
             if (endpoint == TestEndpoint.AnthropicMessages) payload["max_tokens"] = 1024;
             var request = RequestParser.Parse(JsonSerializer.SerializeToElement(payload), endpoint);
             request.Model = model;
@@ -1530,6 +1533,14 @@ public sealed class PluginUploadTests
                 Request = request, HttpClient = http, CancellationToken = token
             });
             return result.Response;
+        }
+        async Task<(int Status, string Body, string? ContentType)> Write(AdapterResponse response, TestEndpoint endpoint)
+        {
+            var context = new DefaultHttpContext();
+            using var buffer = new MemoryStream();
+            context.Response.Body = buffer;
+            await ProtocolResponseWriter.WriteAsync(context, response, endpoint, response.Completion?.Model ?? "fallback", token);
+            return (context.Response.StatusCode, Encoding.UTF8.GetString(buffer.ToArray()), context.Response.ContentType);
         }
 
         foreach (var (model, endpoint) in new[] { ("chat", TestEndpoint.ChatCompletions), ("native", TestEndpoint.AnthropicMessages) })
@@ -1550,7 +1561,39 @@ public sealed class PluginUploadTests
             (await Send(model, endpoint, "error")).StatusCode.Should().Be(502);
             (await Send(model, endpoint, "forbidden")).StatusCode.Should().Be(403);
         }
-        (await Send("native", TestEndpoint.ChatCompletions)).Error.Should().Contain("/v1/messages");
+
+        var crossChat = await Send("native", TestEndpoint.ChatCompletions);
+        crossChat.StatusCode.Should().Be(200);
+        crossChat.IsRawPassthrough.Should().BeFalse();
+        crossChat.Completion.Should().NotBeNull();
+        var crossChatJson = await Write(crossChat, TestEndpoint.ChatCompletions);
+        JsonSerializer.Deserialize<JsonElement>(crossChatJson.Body)
+            .GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString().Should().Be("回答");
+        crossChatJson.Body.Should().Contain("\"usage\"");
+        (await Send("native", TestEndpoint.ChatCompletions, "truncated")).StatusCode.Should().Be(502);
+        (await Send("native", TestEndpoint.ChatCompletions, "error")).StatusCode.Should().Be(502);
+        var crossForbidden = await Send("native", TestEndpoint.ChatCompletions, "forbidden");
+        crossForbidden.StatusCode.Should().Be(403);
+        crossForbidden.Error.Should().Contain("forbidden");
+
+        var crossResponses = await Send("native", TestEndpoint.Responses);
+        crossResponses.StatusCode.Should().Be(200);
+        crossResponses.IsRawPassthrough.Should().BeFalse();
+        var responsesJson = await Write(crossResponses, TestEndpoint.Responses);
+        JsonSerializer.Deserialize<JsonElement>(responsesJson.Body)
+            .GetProperty("output")[0].GetProperty("content")[0].GetProperty("text").GetString().Should().Be("回答");
+
+        var crossStream = await Send("native", TestEndpoint.ChatCompletions, stream: true);
+        crossStream.IsStreaming.Should().BeTrue();
+        crossStream.IsRawPassthrough.Should().BeFalse();
+        var crossStreamWire = await Write(crossStream, TestEndpoint.ChatCompletions);
+        crossStreamWire.ContentType.Should().StartWith("text/event-stream");
+        crossStreamWire.Body.Should().Contain("\"content\":\"\\u56DE\\u7B54\"").And.EndWith("data: [DONE]\n\n");
+
+        var crossResponsesStream = await Send("native", TestEndpoint.Responses, stream: true);
+        var responsesStreamWire = await Write(crossResponsesStream, TestEndpoint.Responses);
+        responsesStreamWire.Body.Should().Contain("response.completed").And.Contain("\"delta\":\"\\u56DE\\u7B54\"");
+
         var streamed = await Send("chat", TestEndpoint.ChatCompletions, stream: true);
         await using (streamed.Lifetime!)
         {
@@ -1562,7 +1605,7 @@ public sealed class PluginUploadTests
     }
 
     [TestMethod]
-    public async Task MagpieOpencodeZenFreeRejectsNonNativeEndpoint()
+    public async Task MagpieOpencodeZenFreeConvertsResponsesAndMessagesToChat()
     {
         if (MagpieBun.Status(null).ResolvedPath is null) Assert.Inconclusive("Install Bun to run the integration test.");
         await using var fixture = new Fixture();
@@ -1580,7 +1623,24 @@ public sealed class PluginUploadTests
                       const body = JSON.parse(init.body)
                       if (!url.endsWith('/chat/completions'))
                         throw new Error('Model is not an available free model for this protocol. Refresh the model list.')
-                      return Response.json({ model: body.model })
+                      if (!body.messages?.length || body.input !== undefined)
+                        return Response.json({error:'请求内容不合法'}, {status:400})
+                      if (body.stream) {
+                        const frames = [
+                          {choices:[{index:0,delta:{content:'回'},finish_reason:''}]},
+                          {choices:[{index:0,delta:{content:'答'},finish_reason:'stop'}]},
+                          {choices:[],usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5}},
+                          '[DONE]'
+                        ]
+                        const events = frames.map(f => 'data: ' + (typeof f === 'string' ? f : JSON.stringify(f)) + '\r\n\r\n')
+                        return new Response(events.join(''), {headers:{'content-type':'text/event-stream; charset=utf-8'}})
+                      }
+                      return Response.json({
+                        id:'chatcmpl-test', object:'chat.completion', created:1, model:body.model,
+                        native_field:'kept',
+                        choices:[{index:0,message:{role:'assistant',content:'回答'},finish_reason:'stop'}],
+                        usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5}
+                      })
                     }
                   }) }
                 })
@@ -1591,11 +1651,22 @@ public sealed class PluginUploadTests
         await fixture.Catalog.MagpieLoginAsync(plugin.PluginKey, new("apiKey", "opencode-zen-free", Key: Guid.NewGuid().ToString("N")), token);
         var terminal = fixture.Platforms.Get("opencode-zen-free")!.Terminal;
         await using var http = new PluginHttpClient(_ => Task.FromResult<PluginProxyBinding?>(null), new HttpClient());
-        async Task<AdapterResponse> Send(TestEndpoint endpoint)
+        async Task<AdapterResponse> Send(TestEndpoint endpoint, bool stream = false)
         {
-            var payload = endpoint == TestEndpoint.Responses
-                ? JsonSerializer.SerializeToElement(new { model = "chat-only", input = "hi" })
-                : JsonSerializer.SerializeToElement(new { model = "chat-only", messages = new[] { new { role = "user", content = "hi" } } });
+            JsonElement payload = endpoint switch
+            {
+                TestEndpoint.Responses => JsonSerializer.SerializeToElement(new { model = "chat-only", input = "hi", stream }),
+                TestEndpoint.AnthropicMessages => JsonSerializer.SerializeToElement(new
+                {
+                    model = "chat-only", max_tokens = 512, stream,
+                    messages = new[] { new { role = "user", content = "hi" } }
+                }),
+                _ => JsonSerializer.SerializeToElement(new
+                {
+                    model = "chat-only", stream,
+                    messages = new[] { new { role = "user", content = "hi" } }
+                })
+            };
             var request = RequestParser.Parse(payload, endpoint);
             request.Model = "chat-only";
             var result = await terminal.InvokeAsync(new PluginAttemptContext
@@ -1605,11 +1676,39 @@ public sealed class PluginUploadTests
             });
             return result.Response;
         }
-        var wrong = await Send(TestEndpoint.Responses);
-        wrong.StatusCode.Should().Be(400);
-        wrong.Error.Should().Contain("/v1/chat/completions");
-        var right = await Send(TestEndpoint.ChatCompletions);
-        right.StatusCode.Should().Be(200);
+        async Task<(int Status, string Body)> Write(AdapterResponse response, TestEndpoint endpoint)
+        {
+            var context = new DefaultHttpContext();
+            using var buffer = new MemoryStream();
+            context.Response.Body = buffer;
+            await ProtocolResponseWriter.WriteAsync(context, response, endpoint, "chat-only", token);
+            return (context.Response.StatusCode, Encoding.UTF8.GetString(buffer.ToArray()));
+        }
+
+        var responses = await Send(TestEndpoint.Responses);
+        responses.StatusCode.Should().Be(200);
+        responses.IsRawPassthrough.Should().BeFalse();
+        var responsesWire = await Write(responses, TestEndpoint.Responses);
+        var responsesJson = JsonSerializer.Deserialize<JsonElement>(responsesWire.Body);
+        responsesJson.GetProperty("output")[0].GetProperty("content")[0].GetProperty("text").GetString().Should().Be("回答");
+        responsesJson.GetProperty("usage").GetProperty("total_tokens").GetInt32().Should().Be(5);
+
+        var responsesStream = await Send(TestEndpoint.Responses, stream: true);
+        var responsesStreamWire = await Write(responsesStream, TestEndpoint.Responses);
+        responsesStreamWire.Body.Should().Contain("response.completed")
+            .And.Contain("\"delta\":\"\\u56DE\"").And.Contain("\"delta\":\"\\u7B54\"");
+
+        var messages = await Send(TestEndpoint.AnthropicMessages);
+        messages.StatusCode.Should().Be(200);
+        messages.IsRawPassthrough.Should().BeFalse();
+        var messagesWire = await Write(messages, TestEndpoint.AnthropicMessages);
+        JsonSerializer.Deserialize<JsonElement>(messagesWire.Body)
+            .GetProperty("content")[0].GetProperty("text").GetString().Should().Be("回答");
+
+        var native = await Send(TestEndpoint.ChatCompletions);
+        native.StatusCode.Should().Be(200);
+        native.IsRawPassthrough.Should().BeTrue();
+        Encoding.UTF8.GetString(native.RawContent!).Should().Contain("native_field").And.Contain("回答");
     }
 
     [TestMethod]

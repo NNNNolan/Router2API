@@ -77,6 +77,34 @@ public sealed class ProtocolConversionOutputTests
     }
 
     [TestMethod]
+    [DataRow("responses")]
+    [DataRow("anthropic")]
+    public async Task StreamToolDeltaWithNameAndArgumentsWritesArgumentsOnce(string protocol)
+    {
+        const string arguments = "{\"q\":\"value\"}";
+        var endpoint = protocol == "responses" ? TestEndpoint.Responses : TestEndpoint.AnthropicMessages;
+        var result = await WriteAsync(endpoint, Streaming(
+            new StreamChunk(null, ToolCalls: [new ToolCallDelta(0, "call_lookup", "function", "lookup", arguments)]),
+            new StreamChunk(null, FinishReason: "tool_calls")));
+
+        var events = ReadEvents(result.Body);
+        if (protocol == "responses")
+        {
+            var deltas = events.Where(item => item.Name == "response.function_call_arguments.delta").ToArray();
+            deltas.Should().ContainSingle();
+            deltas[0].Data["delta"]!.GetValue<string>().Should().Be(arguments);
+            events.Single(item => item.Name == "response.function_call_arguments.done").Data["arguments"]!
+                .GetValue<string>().Should().Be(arguments);
+        }
+        else
+        {
+            var deltas = events.Where(item => item.Name == "content_block_delta").ToArray();
+            deltas.Should().ContainSingle();
+            deltas[0].Data["delta"]!["partial_json"]!.GetValue<string>().Should().Be(arguments);
+        }
+    }
+
+    [TestMethod]
     [DataRow("length", "{\"q\":")]
     [DataRow("max_tokens", "{\"q\":")]
     [DataRow("length", "")]
