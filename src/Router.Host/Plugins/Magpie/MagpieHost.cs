@@ -72,12 +72,7 @@ internal sealed class MagpieHost(
         Directory.CreateDirectory(data);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(data, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        var env = new Dictionary<string, string>();
-        foreach (var key in new[] { "PATH", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LANG", "TZ", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA" })
-            if (Environment.GetEnvironmentVariable(key) is { } value) env[key] = value;
-        env["MAGPIE_CONFIG_DIR"] = data;
-        env["WB_CONFIG_DIR"] = data;
-        if (!string.IsNullOrWhiteSpace(address)) env["MAGPIE_ADDR"] = address;
+        var env = BuildEnvironment(data, address);
         PluginHostClient client;
         try
         {
@@ -169,6 +164,19 @@ internal sealed class MagpieHost(
             await client.DisposeAsync();
             throw;
         }
+    }
+
+    internal static Dictionary<string, string> BuildEnvironment(string data, string? address)
+    {
+        var env = new Dictionary<string, string>();
+        foreach (var key in new[] { "PATH", "SystemRoot", "ComSpec", "TEMP", "TMP", "TMPDIR", "LANG", "TZ", "USERPROFILE", "HOME", "LOCALAPPDATA", "APPDATA" })
+            if (Environment.GetEnvironmentVariable(key) is { } value) env[key] = value;
+        env["MAGPIE_CONFIG_DIR"] = data;
+        env["WB_CONFIG_DIR"] = data;
+        env["MAGPIE_FINGERPRINT_DATA_DIR"] = Path.Combine(data, "fingerprint");
+        if (!string.IsNullOrWhiteSpace(address)) env["MAGPIE_ADDR"] = address;
+        if (!string.IsNullOrWhiteSpace(address)) env["MAGPIE_FINGERPRINT_GATEWAY"] = $"http://{address}";
+        return env;
     }
 
     private static JsonArray CopyArray(JsonNode? value) =>

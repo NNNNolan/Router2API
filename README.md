@@ -104,7 +104,7 @@ plugins/
 1. 打开「配置中心 → Magpie 插件运行时」查看 Bun 检测结果。路径留空即可自动查找。Docker 镜像自带 Bun，Windows x64 和 ARM64 在本机找不到 Bun 时，会在首次启用提供方时自动下载官方 Bun 1.4.2，校验 SHA-256 后缓存到宿主程序旁的 `MagpieRuntime` 目录。纯页面插件无需 Bun。
 2. 打开「插件管理 → Magpie 市场」，按来源、类型、名称或平台筛选，勾选「只看未安装」可隐藏已有插件。点击「安装」核对来源、包名和版本。也可上传含原版 `package.json` 和入口文件的单包 ZIP。
 3. 订阅插件启用后，从「插件 → Magpie 订阅」或已安装卡片的「管理订阅」进入统一的 Magpie 订阅管理页：汇总全部订阅插件的平台、账号与积分，可按插件、平台、状态或关键词筛选账号。选择订阅后点击「账号与设置」，按插件声明的方式登录。平台开关来自 `auth.options`，修改后立即生效，保存在 `plugins/.magpie/provider-options.json`。登录后在「模型广场」刷新并测试。测试窗口按模型声明预选端点。WorkBuddy 国内版的 Claude 使用 Messages，其他文本模型和国际版使用 Chat Completions。两站都要求流式请求，宿主会为非流式调用收集上游事件并返回完整 JSON。统一订阅页的「每日签到」按插件声明的 `auth.checkin` 展示平台开关：开关写入 `plugins/.magpie/settings.json` 的 `pluginCheckins`（WorkBuddy 同步 `workbuddyCheckin`，并兼容 Trae/MiniMax/Qoder 旧开关）；宿主按「配置中心 → Magpie 插件运行时 → 每日签到开始时间（北京时间）」配置的时间（默认 10:00，配置键 `Plugins.Magpie.CheckinStartTime`）起自动执行一次（手动「立即签到」不受时间限制），失败按 Magpie 规则重试，账本写入 `plugins/.magpie/plugin-checkin.json`（`<provider>|<sign-in key>`），供 WorkBuddy 任务、WorkBuddy Plus 等看板读取今日签到结果。`settings.json` 的 `checkinOff` 中列出的账号不参与自动签到。每次实际签到及手动重复点击跳过都会写入「日志 → 任务日志」，任务名为 `magpie-checkin`，包含账号、结果、积分、耗时和触发方式。
-4. 页面插件安装后可从「插件」菜单或卡片的「打开页面」进入。原版「用量速览」按浏览器本地日期读取 Router2API 今天、近 7 天或近 30 天的用量汇总。宿主未统计费用、缓存和 reasoning，相关字段为占位。页面支持读取宿主用量统计（`usage:summary`、`usage:day`）与平台列表（`providers:list`）。带后台入口并声明 `magpie.page` 和字符串选项 `magpie.options.dashboardUrl` 的混合包可选择「仅安装入口页」。WorkBuddy 任务默认打开当前访问主机的 HTTP 4390 端口，本机默认地址为 `http://127.0.0.1:4390/`。实际看板由独立服务提供，若地址不同，可在页面顶部修改并保存，清空后可恢复默认。地址按插件保存在服务端看板转发配置中。声明 `page.service`、网关钩子或上述三项以外权限的页面会显示原因并禁用安装。
+4. 页面插件安装后可从「插件」菜单或卡片的「打开页面」进入。原版「用量速览」按浏览器本地日期读取 Router2API 今天、近 7 天或近 30 天的用量汇总。宿主未统计费用、缓存和 reasoning，相关字段为占位。页面支持读取宿主用量统计（`usage:summary`、`usage:day`）与平台列表（`providers:list`）。带后台入口并声明 `magpie.page` 和字符串选项 `magpie.options.dashboardUrl` 的混合包可选择「仅安装入口页」。WorkBuddy 任务默认打开当前访问主机的 HTTP 4390 端口，本机默认地址为 `http://127.0.0.1:4390/`。实际看板由独立服务提供，若地址不同，可在页面顶部修改并保存，清空后可恢复默认。地址按插件保存在服务端看板转发配置中。声明 `magpie.page.service {port, option}` 的页面由带后台入口的插件提供本地 HTTP 服务，宿主通过 `/api/magpie/page-service/` 同源代理到 `127.0.0.1:<port>`，手机或远程浏览器也能在当前页面使用；纯静态页面声明的 `service` 会被忽略，无法借此访问本机端口。网关钩子或上述三项以外权限的页面仍会显示原因并禁用安装。
 5. WorkBuddy Plus（`magpie-workbuddy-plus`）是带后台入口的独立看板插件。安装后宿主保留并运行其 `index.mjs`，后台服务默认监听 `http://127.0.0.1:3439/`，可在插件页或「看板转发」通过 Router2API 在当前页面打开，无需手工填写地址。旧版本安装若已丢失 `index.mjs`，需在 Magpie 市场更新或重新安装一次。每日签到复用订阅插件的 `auth.checkin`，结果写入 `plugins/.magpie/plugin-checkin.json`，Plus 看板只读展示该账本。
 6. 版本变化时可在市场更新。已禁用的包更新后仍需手动启用。提供方变更会重新初始化整个 Magpie 提供方集合，校验成功后切换，旧进程等待已有响应结束。前一轮仍在排空时，下一次更新超过宿主排空时限会失败，可稍后重试。Windows 下每一代 Bun 由独立的作业对象管理，强制停止调试时系统会回收该进程树。
 
@@ -146,7 +146,7 @@ Compose 的 `router2api.environment` 支持 `ROUTER2API_Plugins__Magpie__Dashboa
 - 「从 GitHub 安装」接受 `owner/repo` 和 GitHub 仓库网址。仓库根目录须包含可直接加载的插件和 package.json，按确认时的提交安装。具体兼容性取决于包内入口和依赖。
 - 「管理来源」可以添加多个市场。填写 GitHub 仓库时采用社区相同的 main 和 dist 分支布局。也可填写 HTTPS 的 registry.json 地址，按需附上 index.json 地址。发行索引中 file 为相对于索引的 `tgz/*.tgz` 路径。省略发行索引时按目录包名查找 npm。自定义来源及安装记录保存在 `plugins/.subscription/subscriptions.json`，移除来源会保留已安装插件。
 
-所有启用的 Magpie 提供方共享一个 Bun 进程和宿主系统权限。只安装可信的自包含提供方包，运行时关闭自动安装依赖。依赖桌面应用、额外 CLI 或本机浏览器的登录方式需要对应环境。中间件、隐私、Agent、工具及依赖本地服务的页面仅供浏览，安装前会检查发行包声明的类型与权限。
+所有启用的 Magpie 提供方共享一个 Bun 进程和宿主系统权限。只安装可信的自包含提供方包，运行时关闭自动安装依赖。依赖桌面应用、额外 CLI 或本机浏览器的登录方式需要对应环境。中间件、隐私、Agent 等未支持类型仅展示不支持原因；工具、提供方和带后台入口的页面安装前会检查发行包声明的类型、权限与入口。
 
 Router2API 在业务数据库的 `accounts` 表中以 `Magpie` 类型明文保存完整授权对象，包含插件扩展字段。请限制数据库及备份的访问权限。Bun 以宿主账号 ID 区分账号，登录和刷新由插件完成，宿主确认保存后才更新运行时缓存。账号页展示身份摘要、授权到期时间和密钥尾号，可检测、停用或重新授权。删除账号会清除该行及运行时绑定，卸载插件会保留数据库中的账号。模型请求使用宿主选择的代理，登录和模型发现由 Magpie 自行联网。
 

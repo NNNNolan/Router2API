@@ -283,9 +283,17 @@ it('仅声明看板的 Magpie 页面注入 magpie.open 桥', () => {
   const bridge = (srcdoc: string) => decodeURIComponent(srcdoc.match(/data:text\/javascript;charset=utf-8,([^"]+)/)![1])
   const withDashboard = bridge(prepareMagpiePage({ ...usagePage, hasDashboard: true }).srcdoc!)
   const withoutDashboard = bridge(prepareMagpiePage({ ...usagePage, hasDashboard: false }).srcdoc!)
-  expect(withDashboard).toMatch(/\)\("[^"]+",true\)/)
-  expect(withoutDashboard).toMatch(/\)\("[^"]+",false\)/)
+  expect(withDashboard).toMatch(/\)\("[^"]+",true,""\)/)
+  expect(withoutDashboard).toMatch(/\)\("[^"]+",false,""\)/)
   expect(withDashboard).toContain('open')
+})
+
+it('声明 page.service 的页面注入同源服务地址并拒绝外部地址', () => {
+  const bridge = (srcdoc: string) => decodeURIComponent(srcdoc.match(/data:text\/javascript;charset=utf-8,([^"]+)/)![1])
+  const serviceUrl = '/api/magpie/page-service/token/'
+  const source = bridge(prepareMagpiePage({ ...usagePage, serviceUrl }).srcdoc!)
+  expect(source).toContain(new URL(serviceUrl, window.location.origin).href)
+  expect(() => prepareMagpiePage({ ...usagePage, serviceUrl: 'https://evil.example/' })).toThrow('页面服务')
 })
 
 it('看板桥仅允许用户主动打开管理页指定的地址，偏好写入拒绝 dashboardUrl', async () => {

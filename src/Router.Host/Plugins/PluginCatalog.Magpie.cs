@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using Router.Contracts.Plugins;
 using Router.Contracts.Host;
@@ -67,6 +69,7 @@ public sealed partial class PluginCatalog
                 var packages = new List<MagpiePackage>();
                 var entries = new Dictionary<string, PluginReleaseEntry>(StringComparer.OrdinalIgnoreCase);
                 var stored = ReadStoredPluginOptions();
+                var pageServices = new List<(MagpiePackage Package, MagpiePageServiceSpec Service)>();
                 foreach (var (key, source) in sources)
                 {
                     token.ThrowIfCancellationRequested();
@@ -80,7 +83,10 @@ public sealed partial class PluginCatalog
                     packages.Add(new MagpiePackage(key, manifest["name"]!.GetValue<string>(), target, options,
                         MagpieManifest.GatewayPath(target, manifest)));
                     entries.Add(key, entry);
+                    if (MagpieManifest.NeedsBackend(target, manifest) && MagpieManifest.PageService(manifest) is { } service)
+                        pageServices.Add((packages[^1], service));
                 }
+                AssignPageServicePorts(pageServices);
                 // 投影必须先于 Bun 启动：后台守护进程会读取 .magpie/plugins.json 中的启停与选项。
                 await WriteMagpieProjectionAsync(activeKeys, token);
                 var bun = await MagpieBun.EnsureAsync(configuration, token);
@@ -94,7 +100,7 @@ public sealed partial class PluginCatalog
                     var manifest = PluginReleaseService.ReadMagpieManifest(path);
                     MagpiePage? page = null;
                     if (MagpieManifest.HasPage(manifest))
-                        page = await MagpieManifest.ReadPageAsync(path, manifest, entry.Name, token);
+                        page = await MagpieManifest.ReadPageAsync(path, manifest, entry.Name, token, package.Options);
                     else if (MagpieManifest.IsDashboard(manifest))
                         page = new MagpiePage("", [], [], manifest["magpie"]?["options"] as JsonObject ?? new JsonObject(),
                             PageOnly: true, HasDashboard: true, HasRealPage: false, RequiresBackend: true,
@@ -204,6 +210,86 @@ public sealed partial class PluginCatalog
             await WriteMagpieProjectionAsync(null, token);
         }
         finally { _reloadLock.Release(); }
+    }
+
+    internal async Task WarmMagpiePageAsync(string pluginKey, CancellationToken token)
+    {
+        var host = _magpie;
+        if (host is null || !host.LoadedPackages.ContainsKey(pluginKey)) return;
+        var startup = StartMagpiePageServiceAsync(host, pluginKey);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(7));
+        try { await startup.WaitAsync(timeout.Token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            logger.LogWarning("Magpie page service warm-up timed out plugin={PluginKey}", pluginKey);
+        }
+    }
+
+    private async Task StartMagpiePageServiceAsync(MagpieHost host, string pluginKey)
+    {
+        try { await host.ClientAsync(_stopMagpie.Token); }
+        catch (OperationCanceledException) when (_stopMagpie.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception exception)
+        {
+            logger.LogWarning("Magpie page service warm-up failed plugin={PluginKey} error={ErrorType}: {Error}",
+                pluginKey, exception.GetType().Name, exception.Message);
+        }
+    }
+
+    internal void AssignPageServicePorts(List<(MagpiePackage Package, MagpiePageServiceSpec Service)> services)
+    {
+        if (services.Count == 0) return;
+        var items = services
+            .Select(item => (item.Package, item.Service,
+                Port: MagpieManifest.ConfiguredPort(item.Service, item.Package.Options)))
+            .ToArray();
+        var reserved = items.Select(item => item.Port).ToHashSet();
+        var assigned = new HashSet<int>();
+        foreach (var item in items)
+        {
+            if (IsPortAvailable(item.Port) && assigned.Add(item.Port)) continue;
+            if (item.Service.Option is not { } option)
+            {
+                assigned.Add(item.Port);
+                continue;
+            }
+            var port = FindFreePort(reserved, assigned);
+            item.Package.Options[option] = port;
+            assigned.Add(port);
+            reserved.Add(port);
+            logger.LogWarning(
+                "Magpie page service port {DesiredPort} is unavailable for plugin={PluginKey}; using {Port}",
+                item.Port, item.Package.Key, port);
+        }
+    }
+
+    private static bool IsPortAvailable(int port)
+    {
+        try
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, port);
+            listener.Start();
+            return true;
+        }
+        catch (Exception exception) when (exception is SocketException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static int FindFreePort(HashSet<int> reserved, HashSet<int> assigned)
+    {
+        for (var attempt = 0; attempt < 64; attempt++)
+        {
+            int port;
+            using (var listener = new TcpListener(IPAddress.Loopback, 0))
+            {
+                listener.Start();
+                port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            }
+            if (!reserved.Contains(port) && !assigned.Contains(port)) return port;
+        }
+        throw new InvalidOperationException("无法为 Magpie 页面服务分配可用端口。");
     }
 
     private async Task RetireMagpieAsync(MagpieHost host, RuntimePlugin[] old)

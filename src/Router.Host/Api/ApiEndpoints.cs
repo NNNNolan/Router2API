@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Security.Cryptography;
@@ -95,6 +96,7 @@ public static class ApiEndpoints
         app.MapPost("/v1/audio/speech", SpeechAsync).RequireCors("v1");
         app.MapPost("/v1/embeddings", EmbeddingsAsync).RequireCors("v1");
         app.MapGet("/v1/models", ModelsAsync).RequireCors("v1");
+        MagpieGatewayEndpoints.Map(app);
         app.MapPost("/api/admin/test/chat", TestChatAsync);
         app.MapPost("/api/admin/test/models", ModelsAsync);
         app.MapPost("/api/admin/test/credentials/{accountId}", TestCredentialAsync);
@@ -611,9 +613,11 @@ public static class ApiEndpoints
         app.MapPost("/api/admin/magpie/dashboards/{pluginKey}/proxy", MagpieDashboard.IssueProxy);
         app.Map("/api/admin/plugins/{pluginKey}/dashboard/{**path}", MagpieDashboard.ReadAsync);
         app.Map("/api/magpie/dashboard/{token}/{**path}", MagpieDashboard.ProxyAsync);
+        app.Map("/api/magpie/page-service/{token}/{**path}", MagpiePageService.ProxyAsync);
     }
 
-    private static IResult GetPluginPage(string pluginKey, IPluginCatalog catalog, IConfiguration configuration, HttpContext context, bool direct = false)
+    private static async Task<IResult> GetPluginPage(string pluginKey, IPluginCatalog catalog, IConfiguration configuration,
+        HttpContext context, bool direct = false)
     {
         if (catalog is PluginCatalog host && host.GetMagpiePage(pluginKey) is { } magpie)
         {
@@ -626,6 +630,15 @@ public static class ApiEndpoints
                         : Results.Unauthorized();
                 // 已打开的直连入口只需检查转发状态，避免重复下发整包静态资源。
                 if (direct) return Results.NoContent();
+            }
+            if (magpie.ServicePort is > 0 && context.Items[typeof(AdminPrincipal)] is AdminPrincipal &&
+                context.Request.Cookies["router_admin_session"] is { Length: > 0 } sessionId)
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                await host.WarmMagpiePageAsync(pluginKey, context.RequestAborted);
+                var token = context.RequestServices.GetRequiredService<DashboardProxyGrants>()
+                    .IssuePageService(pluginKey, magpie.ServicePort.Value, sessionId);
+                return Results.Ok(magpie with { ServiceUrl = $"/api/magpie/page-service/{token}/" });
             }
             return Results.Ok(magpie);
         }
@@ -829,7 +842,7 @@ public static class ApiEndpoints
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        var context = CreateRequestContext(request, httpContext);
+        var context = await CreateRequestContextAsync(request, httpContext);
         try
         {
             await pipeline.ExecuteAsync(context);
@@ -874,10 +887,15 @@ public static class ApiEndpoints
         HttpContext httpContext,
         TestOverrides? overrides = null)
     {
-        var context = CreateRequestContext(request, httpContext, overrides);
+        var context = await CreateRequestContextAsync(request, httpContext, overrides);
+        var route = context.Items.TryGetValue(MagpieGatewayAccess.RouteItem, out var routeValue)
+            ? routeValue as MagpieRouteEntry : null;
+        var tracker = route is null ? null : httpContext.RequestServices.GetService<MagpieRouteTracker>();
         try
         {
             await pipeline.ExecuteAsync(context);
+            if (route is not null && tracker is not null)
+                RecordMagpieRoute(httpContext, context, request, tracker, route, writeHeaders: true);
             await ProtocolResponseWriter.WriteAsync(
                 httpContext,
                 context.Response ?? AdapterResponse.ServerError("empty response"),
@@ -889,20 +907,57 @@ public static class ApiEndpoints
         }
         finally
         {
+            if (route is not null && tracker is not null && !route.Done)
+                RecordMagpieRoute(httpContext, context, request, tracker, route, writeHeaders: false);
             if (context.Response?.Lifetime is { } lifetime) await lifetime.DisposeAsync();
         }
     }
 
-    private static RequestContext CreateRequestContext(
+    private static void RecordMagpieRoute(HttpContext httpContext, RequestContext context, AdapterRequest request,
+        MagpieRouteTracker tracker, MagpieRouteEntry route, bool writeHeaders)
+    {
+        var (provider, model) = MagpieRouteIdentity(context, request);
+        var pin = context.Items.TryGetValue(MagpieGatewayAccess.PinItem, out var value) ? value as MagpieAccountPin : null;
+        route.Complete(provider, model, context.Response?.StatusCode ?? StatusCodes.Status500InternalServerError,
+            pin?.Who, pin?.Account);
+        if (!writeHeaders) return;
+        httpContext.Response.Headers["X-Magpie-Route"] = route.Id.ToString(CultureInfo.InvariantCulture);
+        if (!string.IsNullOrEmpty(provider)) httpContext.Response.Headers["X-Magpie-Provider"] = provider;
+        if (!string.IsNullOrEmpty(model)) httpContext.Response.Headers["X-Magpie-Model"] = model;
+    }
+
+    private static (string? Provider, string? Model) MagpieRouteIdentity(RequestContext context, AdapterRequest request)
+    {
+        var platform = context.SelectedPlatform;
+        var model = context.Items.TryGetValue(MagpieGatewayAccess.RouteModelItem, out var value) ? value as string : null;
+        if (string.IsNullOrEmpty(model))
+        {
+            if (string.IsNullOrEmpty(platform))
+            {
+                var slash = request.Model.IndexOf('/');
+                if (slash > 0)
+                {
+                    platform = request.Model[..slash];
+                    model = request.Model[(slash + 1)..];
+                }
+            }
+            else
+            {
+                model = request.Model.StartsWith(platform + "/", StringComparison.OrdinalIgnoreCase)
+                    ? request.Model[(platform.Length + 1)..] : request.Model;
+            }
+        }
+        if (string.IsNullOrEmpty(platform)) return (null, null);
+        if (string.IsNullOrEmpty(model)) return (platform, null);
+        return (platform, $"{platform}/{model}");
+    }
+
+    private static async Task<RequestContext> CreateRequestContextAsync(
         AdapterRequest request,
         HttpContext httpContext,
         TestOverrides? overrides = null)
     {
-        CaptureRequestHeaders(
-            httpContext,
-            request,
-            captureAllHeaders: httpContext.Request.Path.StartsWithSegments("/v1", StringComparison.OrdinalIgnoreCase));
-        return new RequestContext
+        var context = new RequestContext
         {
             Request = request,
             Services = httpContext.RequestServices,
@@ -910,6 +965,27 @@ public static class ApiEndpoints
             CancellationToken = httpContext.RequestAborted,
             TraceId = TraceIdContext.GetOrCreate(httpContext)
         };
+        var gateway = httpContext.RequestServices.GetService<MagpieGatewayAccess>();
+        if (gateway?.IsTrusted(httpContext) == true &&
+            httpContext.Request.Path.StartsWithSegments("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            var pin = await MagpieGatewayAccounts.ResolvePinAsync(request, httpContext, httpContext.RequestAborted);
+            if (pin is not null)
+            {
+                overrides ??= new TestOverrides();
+                overrides.AccountId = pin.AccountId;
+                overrides.SkipCooldown = true;
+                context.TestOverrides = overrides;
+                context.Items[MagpieGatewayAccess.PinItem] = pin;
+            }
+            if (httpContext.RequestServices.GetService<MagpieRouteTracker>() is { } tracker)
+                context.Items[MagpieGatewayAccess.RouteItem] = tracker.Start(MagpieGatewayAccounts.Session(httpContext));
+        }
+        CaptureRequestHeaders(
+            httpContext,
+            request,
+            captureAllHeaders: httpContext.Request.Path.StartsWithSegments("/v1", StringComparison.OrdinalIgnoreCase));
+        return context;
     }
 
     private static void CaptureRequestHeaders(
@@ -920,6 +996,7 @@ public static class ApiEndpoints
         foreach (var header in httpContext.Request.Headers)
         {
             var name = header.Key;
+            if (name.StartsWith("x-magpie-", StringComparison.OrdinalIgnoreCase)) continue;
             if (captureAllHeaders)
                 request.DownstreamRequestHeaders[name] = header.Value.ToArray();
             if (!IsSafeRequestHeader(name)) continue;
@@ -930,6 +1007,7 @@ public static class ApiEndpoints
     private static bool IsSafeRequestHeader(string name)
     {
         if (name.StartsWith("x-forwarded-", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("x-magpie-", StringComparison.OrdinalIgnoreCase)
             || name.Equals("x-real-ip", StringComparison.OrdinalIgnoreCase)
             || name.Equals("x-trace-id", StringComparison.OrdinalIgnoreCase)
             || name.Equals("x-csrf-token", StringComparison.OrdinalIgnoreCase)
@@ -1059,8 +1137,21 @@ public static class ApiEndpoints
         IModelCatalog catalog,
         ModelMappingStore mappings,
         IPlatformRegistry platforms,
+        HttpContext httpContext,
         CancellationToken cancellationToken)
     {
+        var gateway = httpContext.RequestServices.GetService<MagpieGatewayAccess>();
+        if (gateway?.IsTrusted(httpContext) == true &&
+            HttpMethods.IsGet(httpContext.Request.Method) &&
+            string.Equals(httpContext.Request.Path.Value, "/v1/models", StringComparison.OrdinalIgnoreCase))
+        {
+            var gatewayModels = await catalog.ListAsync(cancellationToken);
+            return Results.Json(new JsonObject
+            {
+                ["object"] = "list",
+                ["data"] = MagpieGatewayModels.Rows(gatewayModels)
+            });
+        }
         bool IsAvailable(ModelMappingTarget target) => target.ResolvePlatform(platforms, out _) is not null;
         var activeMappings = mappings.List().Where(mapping => mapping.Enabled).ToArray();
         var hiddenModels = activeMappings.SelectMany(mapping => mapping.Targets)

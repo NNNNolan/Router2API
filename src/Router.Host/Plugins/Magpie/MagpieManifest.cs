@@ -1,6 +1,9 @@
+using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace Router.Host.Plugins.Magpie;
+
+internal sealed record MagpiePageServiceSpec(int Port, string? Option);
 
 /// <summary>从 package.json 计算 Magpie 页面与后台运行能力，不依赖目录 ID 前缀。</summary>
 internal static class MagpieManifest
@@ -38,6 +41,62 @@ internal static class MagpieManifest
             if (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
             yield return path;
         }
+    }
+
+    internal static MagpiePageServiceSpec? PageService(JsonObject package)
+    {
+        if (package["magpie"]?["page"] is not JsonObject page ||
+            page["service"] is not JsonObject service || !TryPort(service["port"], out var port))
+            return null;
+        var option = service["option"] is JsonValue value && value.TryGetValue<string>(out var text)
+            ? text.Trim()
+            : "";
+        if (option.Length > 64) option = "";
+        return new MagpiePageServiceSpec(port, option.Length == 0 ? null : option);
+    }
+
+    internal static int? ServicePort(string root, JsonObject package, JsonObject? options = null)
+    {
+        if (!NeedsBackend(root, package) || PageService(package) is not { } service) return null;
+        return ConfiguredPort(service, options);
+    }
+
+    internal static int ConfiguredPort(MagpiePageServiceSpec service, JsonObject? options = null)
+    {
+        if (service.Option is { } option && options?[option] is { } configured && TryPort(configured, out var port))
+            return port;
+        return service.Port;
+    }
+
+    internal static bool TryPort(JsonNode? node, out int port)
+    {
+        port = 0;
+        if (node is not JsonValue value) return false;
+        if (value.GetValueKind() == System.Text.Json.JsonValueKind.Number)
+        {
+            if (value.TryGetValue<int>(out var number))
+            {
+                if (number is < 1 or > 65535) return false;
+                port = number;
+                return true;
+            }
+            if (value.TryGetValue<double>(out var real) && double.IsFinite(real) && real == Math.Floor(real) &&
+                real is >= 1 and <= 65535)
+            {
+                port = (int)real;
+                return true;
+            }
+            return false;
+        }
+        if (value.GetValueKind() == System.Text.Json.JsonValueKind.String &&
+            value.TryGetValue<string>(out var text) &&
+            int.TryParse(text.Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) &&
+            parsed is >= 1 and <= 65535)
+        {
+            port = parsed;
+            return true;
+        }
+        return false;
     }
 
     internal static void RemoveHostEntries(string root)
@@ -100,14 +159,12 @@ internal static class MagpieManifest
     };
 
     internal static async Task<MagpiePage> ReadPageAsync(string root, JsonObject package,
-        string fallbackTitle, CancellationToken cancellationToken)
+        string fallbackTitle, CancellationToken cancellationToken, JsonObject? resolvedOptions = null)
     {
         var magpie = package["magpie"] as JsonObject
             ?? throw new InvalidDataException("找不到 Magpie 页面入口。");
         var page = magpie["page"] as JsonObject
             ?? throw new InvalidDataException("找不到 Magpie 页面入口。");
-        if (page["service"] is not null)
-            throw new InvalidDataException("不支持依赖本地服务的 Magpie 页面入口。");
         var permissions = magpie["permissions"] is JsonArray declared
             ? declared.Select(p => p?.GetValue<string>() ?? "").ToArray()
             : [];
@@ -118,9 +175,10 @@ internal static class MagpieManifest
         var requiresBackend = NeedsBackend(root, package);
         var title = MagpiePageLoader.Title(package, fallbackTitle);
         var defaultPort = DefaultPort(package);
+        var servicePort = ServicePort(root, package, resolvedOptions ?? options);
         if (MagpiePageLoader.UsesExternalDashboard(package["name"]?.ToString()))
             return new MagpiePage("", [], permissions, options, PageOnly: true, HasDashboard: true, HasRealPage: false,
-                RequiresBackend: requiresBackend, ExternalTitle: title, DefaultPort: defaultPort);
+                RequiresBackend: requiresBackend, ExternalTitle: title, DefaultPort: defaultPort, ServicePort: servicePort);
 
         var file = page["file"]?.ToString();
         if (file is null || !file.StartsWith("page/", StringComparison.Ordinal) ||
@@ -148,6 +206,6 @@ internal static class MagpieManifest
             files[relative] = Convert.ToBase64String(await File.ReadAllBytesAsync(asset, cancellationToken));
         }
         return new MagpiePage(html, files, permissions, options, PageOnly: !requiresBackend, HasDashboard: dashboard, HasRealPage: true,
-            RequiresBackend: requiresBackend, DefaultPort: defaultPort);
+            RequiresBackend: requiresBackend, DefaultPort: defaultPort, ServicePort: servicePort);
     }
 }

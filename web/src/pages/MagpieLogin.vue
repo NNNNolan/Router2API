@@ -4,14 +4,20 @@ import { useQueryClient } from '@tanstack/vue-query'
 import { NAlert, NButton, NInput, NModal, NSelect, NSwitch, useMessage, type SelectRenderLabel } from 'naive-ui'
 import { api, type MagpieAuthorization, type MagpieOption, type MagpiePrompt, type MagpieProvider } from '@/services/api'
 
-const props = defineProps<{ id: string; initialPlatform?: string; accountId?: string }>()
-const emit = defineEmits<{ close: []; linked: [provider: string] }>()
+const props = defineProps<{
+  id?: string
+  initialPlatform?: string
+  accountId?: string
+  publicMode?: boolean
+  embedded?: boolean
+}>()
+const emit = defineEmits<{ close: []; linked: [provider: string, label: string] }>()
 const message = useMessage()
 const queries = useQueryClient()
 const controller = new AbortController()
 onBeforeUnmount(() => controller.abort())
 const providers = ref<MagpieProvider[]>([])
-const selected = ref('')
+const selected = ref(props.initialPlatform ?? '')
 const index = ref(0)
 const platform = computed(() => providers.value.find(p => p.id === selected.value))
 const methods = computed(() => platform.value?.methods ?? [])
@@ -33,7 +39,10 @@ const link = computed(() => {
 })
 
 function call<T>(action: string, extra: Record<string, unknown> = {}) {
-  return api.magpieLogin<T>(props.id, { action, provider: selected.value, accountId: props.accountId, method: index.value, inputs: inputs.value, ...extra }, controller.signal)
+  const body = { action, provider: selected.value, accountId: props.accountId, method: index.value, inputs: inputs.value, ...extra }
+  if (!props.id) throw new Error('缺少 Magpie 插件标识')
+  if (props.publicMode) return api.magpiePublicLogin<T>(props.id, body, controller.signal)
+  return api.magpieLogin<T>(props.id, body, controller.signal)
 }
 async function run(action: () => Promise<void>) {
   busy.value = true
@@ -50,6 +59,7 @@ async function setOption(option: MagpieOption, value: boolean) {
   const confirmation = option.confirms?.zh || option.confirm
   if (value && confirmation && !window.confirm(confirmation)) return
   await run(async () => {
+    if (!props.id) throw new Error('缺少 Magpie 插件标识')
     option.value = await api.setMagpieOption(props.id, selected.value, option.key, value)
     await queries.invalidateQueries({ queryKey: ['model-plaza'] })
   })
@@ -70,7 +80,7 @@ async function proceed() {
     await nextPrompt()
     return
   }
-  type LinkedAccount = { provider: string; label: string }
+  type LinkedAccount = { provider: string; label?: string }
   let account: LinkedAccount
   if (authorization.value) {
     const { session, generation } = authorization.value
@@ -82,9 +92,13 @@ async function proceed() {
   } else {
     account = await call<LinkedAccount>('apiKey', { key: answer.value })
   }
-  message.success('已关联账号 ' + account.label)
-  emit('linked', account.provider)
-  await Promise.all([queries.invalidateQueries({ queryKey: ['accounts'] }), queries.invalidateQueries({ queryKey: ['model-plaza'] })])
+  if (!props.publicMode) {
+    message.success('已关联账号 ' + (account.label || account.provider))
+    emit('linked', account.provider, account.label ?? '')
+    await Promise.all([queries.invalidateQueries({ queryKey: ['accounts'] }), queries.invalidateQueries({ queryKey: ['model-plaza'] })])
+  } else {
+    emit('linked', account.provider, account.label ?? '')
+  }
   emit('close')
 }
 void run(async () => {
@@ -94,14 +108,18 @@ void run(async () => {
 </script>
 
 <template>
-  <NModal show preset="card" title="Magpie 账号与设置" style="width:min(480px, calc(100vw - 32px))" @update:show="emit('close')">
-    <div class="plugin-subscribe-form">
-      <label>平台</label>
-      <NSelect :value="selected" :disabled="busy || !!accountId" :options="providers.map(p => ({ label: p.name || p.id, value: p.id }))" :render-label="renderOptionLabel" @update:value="value => run(() => reset(value, 0))" />
-      <div v-for="option in platform?.options" :key="option.key" class="provider-option">
-        <div>{{ option.labels?.zh || option.label }}<small>{{ option.descriptions?.zh || option.description }}</small></div>
-        <NSwitch :value="option.value" :disabled="busy" :aria-label="option.labels?.zh || option.label" @update:value="value => setOption(option, value)" />
-      </div>
+  <component :is="embedded ? 'div' : NModal"
+    v-bind="embedded ? {} : { show: true, preset: 'card', title: 'Magpie 账号与设置', style: 'width:min(480px, calc(100vw - 32px))' }"
+    @update:show="emit('close')">
+    <div class="plugin-subscribe-form" :class="{ 'magpie-login-embedded': embedded }">
+      <template v-if="!publicMode">
+        <label>平台</label>
+        <NSelect :value="selected" :disabled="busy || !!accountId" :options="providers.map(p => ({ label: p.name || p.id, value: p.id }))" :render-label="renderOptionLabel" @update:value="value => run(() => reset(value, 0))" />
+        <div v-for="option in platform?.options" :key="option.key" class="provider-option">
+          <div>{{ option.labels?.zh || option.label }}<small>{{ option.descriptions?.zh || option.description }}</small></div>
+          <NSwitch :value="option.value" :disabled="busy" :aria-label="option.labels?.zh || option.label" @update:value="value => setOption(option, value)" />
+        </div>
+      </template>
       <label>登录方式</label>
       <NSelect :value="index" :disabled="busy" :options="options" :render-label="renderOptionLabel" @update:value="value => run(() => reset(selected, value))" />
       <template v-if="prompt">
@@ -116,17 +134,18 @@ void run(async () => {
       </template>
       <NInput v-else-if="needKey" v-model:value="answer" type="password" :placeholder="method.placeholder || 'API Key'" :disabled="busy" />
       <NAlert v-if="error" type="error">{{ error }}</NAlert>
-      <div class="modal-actions">
-        <NButton @click="emit('close')">关闭</NButton>
-        <NButton type="primary" :loading="busy" :disabled="!method || (!prompt && needKey && !answer.trim())" @click="run(proceed)">
+      <div class="modal-actions" :class="{ 'is-embedded': embedded }">
+        <NButton v-if="!embedded" @click="emit('close')">关闭</NButton>
+        <NButton type="primary" :block="embedded" :loading="busy" :disabled="!method || (!prompt && needKey && !answer.trim())" @click="run(proceed)">
           {{ prompt ? '下一步' : authorization ? '完成授权' : '登录' }}
         </NButton>
       </div>
     </div>
-  </NModal>
+  </component>
 </template>
 
 <style scoped>
 .provider-option { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .provider-option small { display: block; margin-top: 4px; color: var(--muted); }
+.magpie-login-embedded { min-width: 0; }
 </style>

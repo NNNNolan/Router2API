@@ -31,6 +31,16 @@ builder.Configuration.AddJsonFile(
     optional: true,
     reloadOnChange: true);
 
+var listenUrls = new List<string>();
+var configuredUrls = builder.Configuration["urls"];
+if (string.IsNullOrWhiteSpace(configuredUrls)) configuredUrls = Environment.GetEnvironmentVariable("DOTNET_URLS");
+if (!string.IsNullOrWhiteSpace(configuredUrls))
+    listenUrls.AddRange(configuredUrls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+if (listenUrls.Count == 0) listenUrls.Add("http://localhost:5000");
+// 供 Magpie 插件运行时调用的专用回环端口，与公开监听地址隔离。
+listenUrls.Add("http://127.0.0.1:0");
+builder.WebHost.UseUrls([.. listenUrls]);
+
 var forwardedHeadersConfiguration = builder.Configuration.GetSection("ForwardedHeaders");
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
@@ -75,7 +85,10 @@ builder.Services.AddRouterInfrastructure(builder.Configuration);
 builder.Services.AddSingleton<RouterPipeline>();
 builder.Services.AddSingleton<PluginCatalog>();
 builder.Services.AddSingleton<IPluginCatalog>(sp => sp.GetRequiredService<PluginCatalog>());
+builder.Services.AddSingleton<MagpieGatewayAccess>();
+builder.Services.AddSingleton<MagpieRouteTracker>();
 builder.Services.AddSingleton<PluginReleaseService>();
+MagpiePublicLoginEndpoints.AddRateLimiter(builder.Services);
 builder.Services.AddHttpClient("MagpieDashboard", client =>
 {
     client.Timeout = TimeSpan.FromSeconds(20);
@@ -109,6 +122,7 @@ builder.Services.AddHostedService<PluginScheduledTaskHostedService>();
 builder.Services.AddHostedService<MagpieCheckinHostedService>();
 builder.Services.AddSingleton<DashboardMonitor>();
 builder.Services.AddSingleton<DashboardProxyGrants>();
+ builder.Services.AddSingleton<MagpieLoginSessionScope>();
 builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<DashboardMonitor>());
 builder.Services.AddHostedService<LogCleanupHostedService>();
 builder.Services.AddLogMigration();
@@ -136,7 +150,24 @@ app.Use((context, next) =>
     RawConnection.Capture(context);
     return next(context);
 });
+app.Use((context, next) =>
+{
+    var gateway = context.RequestServices.GetRequiredService<MagpieGatewayAccess>();
+    if (gateway.Owns(context))
+    {
+        var hostName = context.Request.Host.Host;
+        var localHost = hostName.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || hostName.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+        if (!localHost || context.Request.Host.Port != gateway.Port || context.Request.Headers.Origin.Count > 0)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return Task.CompletedTask;
+        }
+    }
+    return next(context);
+});
 app.UseForwardedHeaders();
+app.UseRateLimiter();
 app.UseResponseCompression();
 app.UseMiddleware<Router.Host.Web.NormalizeDuplicateContentTypeMiddleware>();
 app.UseCors("v1");
@@ -171,21 +202,28 @@ if (hasFrontend)
 await using (app)
 {
     await app.StartAsync();
-    catalog.SetMagpieAddress(ResolveMagpieAddress(app));
+    var gateway = app.Services.GetRequiredService<MagpieGatewayAccess>();
+    var gatewayPort = ResolveGatewayPort(app, listenUrls);
+    if (gatewayPort <= 0) throw new InvalidOperationException("Magpie 专用回环网关端口未启动。");
+    gateway.Port = gatewayPort;
+    catalog.SetMagpieAddress(gateway.Address);
     await catalog.ReloadAsync(null);
     await app.WaitForShutdownAsync();
 }
 
-static string? ResolveMagpieAddress(WebApplication app)
+static int ResolveGatewayPort(WebApplication app, IReadOnlyCollection<string> urls)
 {
+    var configuredPorts = new HashSet<int>();
+    foreach (var value in urls)
+        if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Port > 0) configuredPorts.Add(uri.Port);
     var addresses = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()?.Addresses;
     foreach (var value in addresses ?? [])
     {
         if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)) continue;
-        var host = uri.Host is "0.0.0.0" or "::" or "[::]" or "*" or "+" or "" ? "127.0.0.1" : uri.Host;
-        return $"{host}:{uri.Port}";
+        if (!IPAddress.TryParse(uri.Host, out var address) || !IPAddress.IsLoopback(address)) continue;
+        if (!configuredPorts.Contains(uri.Port)) return uri.Port;
     }
-    return null;
+    return 0;
 }
 
 public partial class Program;

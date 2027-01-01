@@ -5,7 +5,7 @@ namespace Router.Host.Plugins.Magpie;
 
 internal sealed record MagpiePage(string Html, Dictionary<string, string> Files, string[] Permissions, JsonObject Options,
     bool PageOnly, bool HasDashboard = false, bool HasRealPage = true, bool RequiresBackend = false,
-    string? ExternalTitle = null, int? DefaultPort = null);
+    string? ExternalTitle = null, int? DefaultPort = null, int? ServicePort = null, string? ServiceUrl = null);
 
 /// <summary>没有后台入口的纯页面包由宿主直接读取 iframe 资源，不需要 Bun。</summary>
 internal sealed class MagpiePageLoader : IPluginPackageLoader
@@ -34,7 +34,6 @@ internal sealed class MagpiePageLoader : IPluginPackageLoader
     internal static string? Unsupported(JsonObject package)
     {
         var magpie = package["magpie"] as JsonObject;
-        if (magpie?["page"]?["service"] is not null) return "不支持依赖本地服务的 Magpie 页面。";
         if (magpie?["permissions"] is JsonArray permissions &&
             permissions.Any(permission => permission?.ToString() is not { } value || !MagpieManifest.AllowsPermission(value)))
             return "该页面请求了额外的宿主读取权限。";

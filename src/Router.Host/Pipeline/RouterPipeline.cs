@@ -152,6 +152,7 @@ public sealed class RouterPipeline(
                 context.SelectedPlatform = platform;
                 context.PluginKey = platforms.Get(platform)?.PluginKey ?? platform;
                 context.Request.Model = normalizedModel;
+                context.Items[MagpieGatewayAccess.RouteModelItem] = normalizedModel;
             }
             metrics.OnRequestStarted(platform);
             started = true;
@@ -405,6 +406,7 @@ public sealed class RouterPipeline(
             context.SelectedPlatform = registration.Name;
             context.PluginKey = registration.PluginKey;
             executedRequest = ModelMappingRequest.Create(context.Request, target.Model);
+            context.Items[MagpieGatewayAccess.RouteModelItem] = target.Model;
             var relaySource = privacy?.IsWhitelisted(target.Platform, target.PluginKey) == true;
             if (relaySource)
                 PrivacyForwarding.Mark(executedRequest,

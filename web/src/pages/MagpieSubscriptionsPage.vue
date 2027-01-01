@@ -34,6 +34,7 @@ const showUsageDetails = ref(false)
 const usageOverrides = ref<Record<string, boolean>>({})
 const checkinSaving = ref<Record<string, boolean>>({})
 const checkinRunning = ref<Record<string, boolean>>({})
+const showPublicLogin = ref(false)
 
 const allPlugins = computed(() => pluginsQuery.data.value ?? [])
 const pluginOrder = computed(() => pluginOrderQuery.data.value?.keys ?? [])
@@ -228,6 +229,7 @@ const editModalOpen = computed({
   get: () => Boolean(editingAccount.value),
   set: value => { if (!value) editingAccount.value = null },
 })
+const publicLoginUrl = computed(() => new URL('/magpie-login', window.location.origin).toString())
 
 function pluginOf(pluginKey: string) { return allPlugins.value.find(plugin => plugin.pluginKey === pluginKey) }
 function pluginName(pluginKey: string) { return pluginOf(pluginKey)?.name ?? pluginKey }
@@ -425,6 +427,26 @@ function openLogin(pluginKey: string, platform?: string, accountId?: string) {
   if (!isPluginActive(pluginKey)) { message.warning('请先启用该 Magpie 插件'); return }
   login.value = { id: pluginKey, platform, accountId }
 }
+async function copyPublicLoginUrl() {
+  try {
+    await navigator.clipboard.writeText(publicLoginUrl.value)
+    message.success('已复制公开登录地址')
+  } catch {
+    const input = document.createElement('textarea')
+    input.value = publicLoginUrl.value
+    input.style.position = 'fixed'
+    input.style.opacity = '0'
+    document.body.appendChild(input)
+    input.select()
+    const copied = document.execCommand('copy')
+    input.remove()
+    if (copied) message.success('已复制公开登录地址')
+    else message.warning('复制失败，请手动选择链接复制')
+  }
+}
+function openPublicLogin() {
+  window.open(publicLoginUrl.value, '_blank', 'noopener,noreferrer')
+}
 function reauthorize(account: Account) {
   editingAccount.value = null
   openLogin(account.pluginKey, account.platform, account.id)
@@ -506,6 +528,10 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
           <p>统一管理已安装 Magpie 订阅插件的平台、账号与积分。</p>
         </div>
         <div class="plugin-manager-actions">
+          <NButton secondary @click="showPublicLogin = true">
+            <template #icon><NIcon :component="KeyOutline" /></template>
+            公开登录
+          </NButton>
           <NButton secondary :loading="refreshing" @click="refreshAll">
             <template #icon><NIcon :component="RefreshOutline" /></template>
             刷新全部
@@ -597,7 +623,9 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
             <div class="magpie-subscription-foot">
               <div class="magpie-subscription-count"><strong>{{ accountsFor(plugin.pluginKey).length }}</strong><span>个账号</span></div>
               <div class="magpie-subscription-credit" :title="subscriptionUsageText(plugin.pluginKey)">{{ subscriptionUsageText(plugin.pluginKey) }}</div>
-              <NButton size="small" type="primary" secondary :disabled="plugin.state !== 'Active'" @click.stop="openLogin(plugin.pluginKey)">账号与设置</NButton>
+              <div class="magpie-subscription-actions">
+                <NButton size="small" type="primary" secondary :disabled="plugin.state !== 'Active'" @click.stop="openLogin(plugin.pluginKey)">账号与设置</NButton>
+              </div>
             </div>
           </div>
         </div>
@@ -708,6 +736,21 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
     </section>
 
     <MagpieLogin v-if="login" :id="login.id" :initial-platform="login.platform" :account-id="login.accountId" @linked="onLinked" @close="login = null" />
+    <NModal v-model:show="showPublicLogin" preset="card" title="公开登录页" style="width: min(520px, calc(100vw - 32px))">
+      <div class="plugin-subscribe-form">
+        <p class="magpie-public-description">任何能访问 Router2API 的人都可以打开此页面，选择已启用的 Magpie 平台完成登录。登录成功后会显示账号名称并保存到订阅管理，公开页面不展示其他账号、凭据或积分信息。</p>
+        <label>公开登录地址</label>
+        <div class="magpie-public-link-row">
+          <NInput :value="publicLoginUrl" readonly />
+          <NButton type="primary" @click="copyPublicLoginUrl">复制</NButton>
+        </div>
+        <p class="magpie-public-note">固定地址，无令牌、不过期。请使用其他人可以访问的 Router2API 地址打开。</p>
+        <div class="modal-actions">
+          <NButton @click="showPublicLogin = false">关闭</NButton>
+          <NButton type="primary" @click="openPublicLogin">打开页面</NButton>
+        </div>
+      </div>
+    </NModal>
     <NModal v-model:show="editModalOpen" preset="card" title="编辑 Magpie 账号" style="width: min(520px, calc(100vw - 32px))">
       <div v-if="editingAccount" class="plugin-subscribe-form">
         <div class="magpie-identity">
@@ -759,10 +802,11 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
 .magpie-subscription-title span { color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
 .magpie-subscription-platforms { display: flex; flex-wrap: wrap; gap: 4px; min-height: 0; }
 .magpie-subscription-muted { color: var(--muted); font-size: 12px; }
-.magpie-subscription-foot { display: flex; align-items: center; gap: 10px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.magpie-subscription-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .magpie-subscription-count { display: flex; align-items: baseline; gap: 4px; flex: none; color: var(--muted); font-size: 12px; }
 .magpie-subscription-count strong { color: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; }
-.magpie-subscription-credit { flex: 1; min-width: 0; overflow: hidden; color: var(--text-secondary); font-size: 12px; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.magpie-subscription-credit { flex: 1; min-width: 64px; overflow: hidden; color: var(--text-secondary); font-size: 12px; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.magpie-subscription-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .magpie-subscription-foot .n-button { flex: none; }
 .magpie-accounts-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .magpie-accounts-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -791,6 +835,10 @@ watch(showUsageDetails, () => { usageOverrides.value = {} })
 .magpie-account-disabled { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; }
 .magpie-identity { display: grid; justify-items: start; gap: 8px; padding: 16px; background: var(--surface-subtle); border-radius: 12px; overflow-wrap: anywhere; }
 .magpie-identity span { color: var(--muted); font-size: 13px; }
+.magpie-public-description { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.65; }
+.magpie-public-link-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.magpie-public-link-row .n-input { flex: 1; min-width: 0; }
+.magpie-public-note { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .magpie-checkin-section { display: grid; gap: 8px; min-width: 0; }
 .magpie-checkin-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); gap: 8px; min-width: 0; }
 .magpie-checkin-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "main summary actions"; align-items: center; gap: 10px; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }

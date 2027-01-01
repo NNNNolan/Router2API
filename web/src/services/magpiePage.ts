@@ -3,7 +3,7 @@ import type { PluginAppearance } from './pluginAppearance'
 import pageStyles from './magpiePage.css?raw'
 
 // 在独立沙箱里执行，序列化后不能引用模块变量。
-function installMagpieBridge(channel: string, dashboard: boolean) {
+function installMagpieBridge(channel: string, dashboard: boolean, service: string) {
   type Theme = { lang: string; dark: boolean; mode: string }
   const listeners = new Set<(value: Theme) => void>()
   let theme: Theme | undefined
@@ -30,6 +30,7 @@ function installMagpieBridge(channel: string, dashboard: boolean) {
       return () => listeners.delete(listener)
     },
     options: { get: () => call('get'), set: (value: unknown) => call('set', undefined, value) },
+    ...(service ? { service } : {}),
     ...(dashboard ? { open: (url: string) => call('open', url) } : {}),
     read: (name: string, params: unknown) => call('read', name, params),
   } })
@@ -60,6 +61,13 @@ const media: Record<string, string> = {
 
 export function prepareMagpiePage(page: MagpiePage) {
   const channel = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  let serviceUrl = ''
+  if (page.serviceUrl) {
+    const url = new URL(page.serviceUrl, window.location.origin)
+    if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/magpie/page-service/'))
+      throw new Error('无效的 Magpie 页面服务地址')
+    serviceUrl = url.href
+  }
   const metadata = {
     channel,
     permissions: page.permissions,
@@ -97,7 +105,8 @@ export function prepareMagpiePage(page: MagpiePage) {
     el.setAttribute(attr, 'data:' + mime + ';base64,' + data)
   }
   const bridge = doc.createElement('script')
-  const source = '(' + installMagpieBridge.toString() + ')(' + JSON.stringify(channel) + ',' + !!page.hasDashboard + ')'
+  const source = '(' + installMagpieBridge.toString() + ')(' + JSON.stringify(channel) + ',' +
+    !!page.hasDashboard + ',' + JSON.stringify(serviceUrl) + ')'
   bridge.src = 'data:text/javascript;charset=utf-8,' + encodeURIComponent(source)
   csp.after(bridge)
   const styles = doc.createElement('style')

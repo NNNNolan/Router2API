@@ -178,6 +178,16 @@ public sealed partial class PluginCatalog
                 File.SetUnixFileMode(MagpieDataRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             await WriteAtomicAsync(MagpiePluginsPath, projection.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n",
                 UnixFileMode.UserRead | UnixFileMode.UserWrite, token);
+            var gatewayPath = Path.Combine(MagpieDataRoot, "gateway.json");
+            if (!string.IsNullOrWhiteSpace(_magpieAddress))
+            {
+                var gateway = new JsonObject { ["addr"] = _magpieAddress }.ToJsonString();
+                await WriteAtomicAsync(gatewayPath, gateway, UnixFileMode.UserRead | UnixFileMode.UserWrite, token);
+            }
+            else if (File.Exists(gatewayPath))
+            {
+                File.Delete(gatewayPath);
+            }
             if (_accounts is null) return;
 
             var auth = new JsonObject();

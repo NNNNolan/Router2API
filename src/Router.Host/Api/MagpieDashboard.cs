@@ -148,7 +148,7 @@ internal static class MagpieDashboard
         if (DashboardSettings.Parse(address) is not { } root)
             return Results.Json(new { error = "独立看板的服务地址配置无效" }, statusCode: 500);
 
-        if (!TryDashboardTarget(root, path, context.Request.QueryString, out var target))
+        if (!TryProxyTarget(root, path, context.Request.QueryString, out var target))
             return Results.BadRequest();
 
         context.Response.Headers.CacheControl = "no-store";
@@ -214,7 +214,7 @@ internal static class MagpieDashboard
         }
 
         var grant = grants.Resolve(token);
-        if (grant is null)
+        if (grant is null || grant.ServicePort is not null)
         {
             await WriteProxyErrorAsync(context, StatusCodes.Status401Unauthorized, "看板会话已失效，请重新打开");
             return;
@@ -239,7 +239,7 @@ internal static class MagpieDashboard
             await WriteProxyErrorAsync(context, StatusCodes.Status409Conflict, "看板地址已更新，请重新打开");
             return;
         }
-        if (!TryDashboardTarget(root, path, context.Request.QueryString, out var target))
+        if (!TryProxyTarget(root, path, context.Request.QueryString, out var target))
         {
             await WriteProxyErrorAsync(context, StatusCodes.Status400BadRequest, "非法的看板路径");
             return;
@@ -341,7 +341,7 @@ internal static class MagpieDashboard
         "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"
     };
 
-    private static bool TryDashboardTarget(Uri root, string? path, QueryString query, out string target)
+    internal static bool TryProxyTarget(Uri root, string? path, QueryString query, out string target)
     {
         // 每段分别编码，始终使用服务端配置的主机、端口和路径前缀。
         var segments = (path ?? "").Split('/');
@@ -354,7 +354,7 @@ internal static class MagpieDashboard
         return true;
     }
 
-    private static async Task<byte[]?> RewriteProxyResponseAsync(HttpResponseMessage response, string prefix, CancellationToken token)
+    internal static async Task<byte[]?> RewriteProxyResponseAsync(HttpResponseMessage response, string prefix, CancellationToken token)
     {
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         var isHtml = string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase) ||
@@ -437,18 +437,21 @@ internal static class MagpieDashboard
             headers["Access-Control-Allow-Private-Network"] = "true";
     }
 
-    private static bool ShouldSkipRequestHeader(string name)
-        => SkippedRequestHeaders.Contains(name)
+    internal static bool ShouldSkipRequestHeader(string name, bool keepOriginAndAuthorization = false)
+        => (SkippedRequestHeaders.Contains(name) &&
+            !(keepOriginAndAuthorization &&
+              (string.Equals(name, "Origin", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase))))
             || name.StartsWith("Sec-Fetch-", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Sec-WebSocket-", StringComparison.OrdinalIgnoreCase)
             || name.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsProxyMethod(string method)
+    internal static bool IsProxyMethod(string method)
         => HttpMethods.IsGet(method) || HttpMethods.IsHead(method) || HttpMethods.IsPost(method)
             || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method)
             || HttpMethods.IsOptions(method);
 
-    private static void CopyProxyResponseHeaders(HttpResponseMessage response, IHeaderDictionary target)
+    internal static void CopyProxyResponseHeaders(HttpResponseMessage response, IHeaderDictionary target)
     {
         Copy(response.Content.Headers, target, "Content-Type");
         Copy(response.Content.Headers, target, "Content-Disposition");
@@ -462,7 +465,7 @@ internal static class MagpieDashboard
         }
     }
 
-    private static async Task WriteProxyErrorAsync(HttpContext context, int statusCode, string error, bool retryable = false)
+    internal static async Task WriteProxyErrorAsync(HttpContext context, int statusCode, string error, bool retryable = false)
     {
         if (context.Response.HasStarted)
         {

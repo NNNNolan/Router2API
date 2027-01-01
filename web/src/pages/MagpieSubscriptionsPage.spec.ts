@@ -314,4 +314,22 @@ describe('Magpie 统一订阅管理', () => {
     await flushPromises()
     expect(runCheckin).toHaveBeenCalledWith('magpie-beta', 'beta')
   })
+
+  it('展示固定公开登录地址并支持复制', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    await render({
+      plugins: [descriptor('magpie-alpha', 'Alpha')],
+      platforms: [platform('alpha', 'magpie-alpha')],
+    })
+
+    await button('公开登录').trigger('click')
+    await flushPromises()
+    expect(document.body.textContent).toContain('固定地址，无令牌、不过期')
+    expect(view!.findAllComponents(NInput).some(input => String(input.props('value') ?? '').endsWith('/magpie-login'))).toBe(true)
+
+    await button('复制').trigger('click')
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/\/magpie-login$/)))
+    expect(message.success).toHaveBeenCalledWith('已复制公开登录地址')
+  })
 })

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using Microsoft.Extensions.Options;
+using Router.Host.Api;
 using Router.Host.Configuration;
 
 namespace Router.Host.Security;
@@ -94,6 +95,14 @@ public sealed class DownstreamApiKeyMiddleware(
     {
         var isDownstream = context.Request.Path.StartsWithSegments("/v1")
             || context.Request.Path.StartsWithSegments("/mcp");
+        // 专用 Magpie 回环端口只服务本地插件运行时；主监听端口仍需下游 Bearer 密钥。
+        var gateway = context.RequestServices.GetService<MagpieGatewayAccess>();
+        if (gateway?.IsTrusted(context) == true
+            && context.Request.Path.StartsWithSegments("/v1"))
+        {
+            await next(context);
+            return;
+        }
         if (!isDownstream
             || !options.CurrentValue.ApiKey.Enabled)
         {

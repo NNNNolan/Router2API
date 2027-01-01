@@ -21,11 +21,13 @@ import ModelMappingsPage from '@/pages/ModelMappingsPage.vue'
 import PrivacyPage from '@/pages/PrivacyPage.vue'
 import TracesPage from '@/pages/TracesPage.vue'
 import LogMigrationPage from '@/pages/LogMigrationPage.vue'
+import MagpiePublicLoginPage from '@/pages/MagpiePublicLoginPage.vue'
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/login', name: 'login', component: LoginPage, meta: { public: true } },
+    { path: '/magpie-login', name: 'magpie-public-login', component: MagpiePublicLoginPage, meta: { public: true } },
     {
       path: '/',
       component: AdminLayout,

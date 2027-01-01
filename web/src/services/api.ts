@@ -144,6 +144,8 @@ export interface MagpiePage {
   requiresBackend?: boolean
   externalTitle?: string | null
   defaultPort?: number | null
+  servicePort?: number | null
+  serviceUrl?: string | null
 }
 export interface MagpieSubscription { kind: 'magpie-subscription'; name: string; version: string }
 export interface MagpieDashboard { kind: 'magpie-dashboard'; revision: string }
@@ -175,6 +177,11 @@ export interface MagpieOption {
 export interface MagpieProvider { id: string; name: string; methods: MagpieMethod[]; options: MagpieOption[] }
 export interface MagpiePrompt { key: string; message: string; messages?: { zh?: string }; placeholder?: string; options?: { label: string; value: string }[] }
 export interface MagpieAuthorization { session: string; generation: string; method: string; url: string; instructions: string }
+export interface MagpiePublicLoginProvider {
+  pluginKey: string
+  provider: string
+  providerName: string
+}
 export interface MagpieUsageWindow {
   name: string
   used: number | null
@@ -485,6 +492,10 @@ export const api = {
     request<boolean>('/api/admin/magpie/' + encodeURIComponent(id) + '/option', { method: 'PUT', body: { provider, key, value } }),
   magpieLogin: <T>(id: string, body: Record<string, unknown>, signal: AbortSignal) =>
     request<T>(`/api/admin/magpie/${encodeURIComponent(id)}/login`, { method: 'POST', body, signal }),
+  magpiePublicLoginProviders: (signal?: AbortSignal) =>
+    request<MagpiePublicLoginProvider[]>('/api/magpie/login/providers', { signal }),
+  magpiePublicLogin: <T>(id: string, body: Record<string, unknown>, signal: AbortSignal) =>
+    request<T>(`/api/magpie/login/${encodeURIComponent(id)}`, { method: 'POST', body, signal }),
   magpieUsage: async (id: string, provider: string, accountId: string, signal?: AbortSignal) =>
     normalizeMagpieUsage(await request<unknown>(
       `/api/admin/magpie/${encodeURIComponent(id)}/usage${queryString({ provider, accountId })}`, { signal })),

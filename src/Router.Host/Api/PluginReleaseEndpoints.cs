@@ -74,6 +74,7 @@ public static class PluginReleaseEndpoints
                 catch (InvalidOperationException exception)
                 { return Results.Conflict(new { error = exception.Message }); }
             });
+        MagpiePublicLoginEndpoints.Map(app);
     }
 
     internal static async Task<IResult> UploadAsync(HttpRequest request, PluginReleaseService service, CancellationToken token)
@@ -103,7 +104,7 @@ public static class PluginReleaseEndpoints
         });
     }
 
-    private static async Task<IResult> Execute<T>(Func<Task<T>> action)
+    internal static async Task<IResult> Execute<T>(Func<Task<T>> action)
     {
         try { return Results.Ok(await action()); }
         catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
